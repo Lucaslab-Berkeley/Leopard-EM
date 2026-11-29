@@ -39,6 +39,9 @@ computational_config:
   gpu_ids: 0
   num_cpus: 1
 apply_global_filtering: true
+# with apply_global_filtering: false, each particle's correlation mean / std are recomputed under its own
+# filters, over this many random orientations and the correlation window (0: keep the search's statistics)
+local_statistics_orientations: 1024
 movie_config:
   enabled: false
   movie_path: path/to/aligned_movie.mrc

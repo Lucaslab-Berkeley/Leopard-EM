@@ -5,11 +5,14 @@ from typing import Any, ClassVar, Literal
 import numpy as np
 import pandas as pd
 import torch
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 from torch_motion_correction.deformation_field import DeformationField
 
 from leopard_em.backend.core_differentiable_refine import core_differentiable_refine
-from leopard_em.backend.core_refine_template import core_refine_template
+from leopard_em.backend.core_refine_template import (
+    core_refine_template,
+    null_orientation_euler_angles,
+)
 from leopard_em.pydantic_models.config import (
     ComputationalConfigRefine,
     DefocusSearchConfig,
@@ -74,6 +77,16 @@ class RefineTemplateManager(BaseModel2DTM):
         If True, apply filtering to the full micrograph before particle extraction.
         If False, filter are calculated and applied to the cropped particle images.
         Default is True.
+    local_statistics_orientations : int
+        With ``apply_global_filtering=False``, the number of random orientations
+        (uniform over SO(3), fixed seed) over which each particle's correlation mean
+        and standard deviation are recomputed from its own filtered image, pooled
+        over the correlation window, in place of the search's per-pixel statistics.
+        The search's statistics were measured under the micrograph's filters, so a
+        particle filtered on its own correlates on another scale wherever its
+        spectrum differs from the micrograph's, which inflates (or deflates) its
+        refined z-score. 0 keeps the search's statistics. Ignored with
+        ``apply_global_filtering=True``. Default is 1024.
     template_volume : ExcludedTensor
         The template volume tensor (excluded from serialization).
     movie_config : MovieConfig
@@ -107,6 +120,7 @@ class RefineTemplateManager(BaseModel2DTM):
     computational_config: ComputationalConfigRefine
     movie_config: MovieConfig
     apply_global_filtering: bool = True
+    local_statistics_orientations: int = Field(default=1024, ge=0)
 
     # Excluded tensors
     template_volume: ExcludedTensor
@@ -425,10 +439,18 @@ class RefineTemplateManager(BaseModel2DTM):
             )
             # Keep as torch.Tensor for differentiable refine
             return result
+        null_kwargs = {}
+        if not self.apply_global_filtering and self.local_statistics_orientations > 0:
+            # per-particle filters: the search's statistics do not match (see the
+            # local_statistics_orientations attribute)
+            null_kwargs["null_euler_angles"] = null_orientation_euler_angles(
+                self.local_statistics_orientations
+            )
         result = core_refine_template(
             batch_size=correlation_batch_size,
             num_cuda_streams=self.computational_config.num_cpus,
             **backend_kwargs,
+            **null_kwargs,
         )
         result = {k: v.cpu().numpy() for k, v in result.items()}
         return result
