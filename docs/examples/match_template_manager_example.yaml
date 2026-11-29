@@ -69,6 +69,7 @@ preprocessing_filters:
     enabled: false
   whitening_filter:
     do_power_spectrum: true
+    edge_taper: 0.05  # cosine roll-off at each edge before the spectrum (0: none)
     enabled: true
     max_freq: 0.5
     num_freq_bins: null

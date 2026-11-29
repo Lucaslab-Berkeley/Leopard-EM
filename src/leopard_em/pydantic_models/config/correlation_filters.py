@@ -21,6 +21,49 @@ _WHITENING_TAKES_IMAGE_SHAPE = (
 )
 
 
+def _edge_taper_window(
+    image_shape: tuple[int, int], edge_taper: float, device: torch.device
+) -> torch.Tensor:
+    """Separable cosine roll-off (a Tukey window), 1 in the interior.
+
+    It falls to 0 over the outer ``edge_taper`` of each axis at each end.
+    """
+    axes = []
+    for n in image_shape:
+        w = torch.ones(n, dtype=torch.float32, device=device)
+        width = round(edge_taper * n)
+        if width > 0:
+            t = (torch.arange(width, dtype=torch.float32, device=device) + 0.5) / width
+            ramp = 0.5 * (1.0 - torch.cos(torch.pi * t))
+            w[:width] = ramp
+            w[n - width :] = torch.minimum(w[n - width :], ramp.flip(0))
+        axes.append(w)
+    return axes[0][:, None] * axes[1][None, :]
+
+
+def _edge_tapered_rfft(
+    ref_img_rfft: torch.Tensor, image_shape: tuple[int, int], edge_taper: float
+) -> torch.Tensor:
+    """The RFFT of the reference image after a cosine roll-off at its edges.
+
+    The DFT treats the image as periodic, so a step between opposite edges (an
+    intensity gradient, or a feature such as a lamella edge cut by the frame) adds a
+    streak along the ``kx = 0`` and ``ky = 0`` axes whose power falls off only as
+    ``1 / k^2``. It can dominate the lowest bins of the radially averaged spectrum and
+    make the whitening there too strong. The mean-subtracted image is rolled off to
+    zero at its edges and rescaled by the window's RMS, so a stationary image keeps its
+    spectrum.
+    """
+    # pylint: disable=not-callable
+    image = torch.fft.irfftn(ref_img_rfft, s=image_shape, dim=(-2, -1))
+    image = image - image.mean(dim=(-2, -1), keepdim=True)
+    window = _edge_taper_window(image_shape, edge_taper, image.device)
+    image = image * (window / window.square().mean().sqrt())
+    tapered = torch.fft.rfftn(image, dim=(-2, -1))
+    tapered[..., 0, 0] = 0.0
+    return tapered
+
+
 class WhiteningFilterConfig(BaseModel2DTM):
     """Configuration for the whitening filter.
 
@@ -41,6 +84,12 @@ class WhiteningFilterConfig(BaseModel2DTM):
         If True, calculate the power spectral density from the power of the
         input image. Default is True. If False, then the power spectral density is
         calculated from the amplitude of the input image.
+    edge_taper : float
+        Roll the reference image off to zero over this fraction of each axis at each
+        edge (a cosine taper) before measuring its spectrum, so that a step between
+        opposite edges does not inflate the lowest frequency bins. Only the spectrum
+        is measured on the tapered image; the filter applies to the image as it is.
+        Default is 0.05; 0 measures the untapered image.
 
     Methods
     -------
@@ -53,6 +102,7 @@ class WhiteningFilterConfig(BaseModel2DTM):
     num_freq_bins: int | None = None
     max_freq: float | None = 0.5  # in terms of Nyquist frequency
     do_power_spectrum: bool | None = True
+    edge_taper: float = Field(default=0.05, ge=0.0, le=0.5)
 
     def calculate_whitening_filter(
         self,
@@ -115,6 +165,11 @@ class WhiteningFilterConfig(BaseModel2DTM):
             raise ValueError(
                 f"Real-space image shape {image_shape} does not match the reference "
                 f"RFFT shape {rfft_shape}."
+            )
+
+        if self.edge_taper > 0:
+            ref_img_rfft = _edge_tapered_rfft(
+                ref_img_rfft, image_shape, self.edge_taper
             )
 
         # Convert to real-space shape for function call. Only the reference's own

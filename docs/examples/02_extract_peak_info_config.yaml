@@ -40,6 +40,7 @@ preprocessing_filters:
     low_freq_cutoff: 0.0
   whitening_filter:
     do_power_spectrum: true
+    edge_taper: 0.05  # cosine roll-off at each edge before the spectrum (0: none)
     enabled: true
     max_freq: 1.0
     num_freq_bins: null
