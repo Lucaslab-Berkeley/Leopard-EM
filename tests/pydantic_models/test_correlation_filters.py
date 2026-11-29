@@ -35,6 +35,7 @@ def test_whitening_filter_config_default():
     assert config.num_freq_bins is None
     assert config.max_freq == 0.5
     assert config.do_power_spectrum is True
+    assert config.edge_taper == 0.05
 
 
 def test_whitening_filter_config_calculate():
@@ -86,7 +87,7 @@ def test_whitening_filter_odd_and_even_image_shapes(image_shape):
 @pytest.mark.parametrize("image_shape", [(32, 33), (33, 33)])
 def test_whitening_filter_odd_width_matches_torch_fourier_filter(image_shape):
     """An odd-width image is whitened on its own real-space frequency grid."""
-    config = WhiteningFilterConfig()
+    config = WhiteningFilterConfig(edge_taper=0.0)  # as torch-fourier-filter
     image_rfft = _random_image_rfft(image_shape)
     expected = whitening_filter(  # pylint: disable=unexpected-keyword-arg
         image_rfft,
@@ -125,6 +126,61 @@ def test_whitening_filter_rejects_mismatched_image_shape():
         config.calculate_whitening_filter(image_rfft, image_shape=(32, 35))
     with pytest.raises(ValueError, match="does not match"):
         config.calculate_whitening_filter(image_rfft, image_shape=(31, 33))
+
+
+def _band_ratio(filter_rfft: torch.Tensor, low: tuple, high: tuple) -> float:
+    """Mean filter value in a low-frequency band over that in a high-frequency band."""
+    h, w = filter_rfft.shape
+    k = torch.sqrt(
+        torch.fft.fftfreq(h)[:, None] ** 2
+        + torch.fft.rfftfreq(2 * (w - 1))[None, :] ** 2
+    )
+    lo = (k >= low[0]) & (k < low[1])
+    hi = (k >= high[0]) & (k < high[1])
+    return float(filter_rfft[lo].mean() / filter_rfft[hi].mean())
+
+
+def test_whitening_filter_edge_taper_zero_is_the_untapered_filter():
+    """edge_taper=0 measures the image as it is (the behaviour before the taper)."""
+    config = WhiteningFilterConfig(edge_taper=0.0)
+    image_rfft = _random_image_rfft((32, 32))
+    expected = whitening_filter(
+        image_rfft,
+        rfft=True,
+        max_freq=config.max_freq,
+        num_freq_bins=config.num_freq_bins,
+        do_power_spectrum=config.do_power_spectrum,
+    )
+    torch.testing.assert_close(config.calculate_whitening_filter(image_rfft), expected)
+
+
+def test_whitening_filter_edge_taper_removes_the_boundary_step():
+    """A gradient makes a step between opposite edges of the (periodic) DFT. Untapered,
+    its streak (power ~ 1 / k^2 along the axes) inflates the power well above the
+    gradient's own frequencies and over-whitens there; tapered, the filter there is
+    that of the image without the gradient. A stationary image is unchanged."""
+    generator = torch.Generator().manual_seed(2)
+    noise = torch.randn(128, 128, generator=generator)
+    ramp = 5.0 * torch.linspace(-1, 1, 128)[:, None] * torch.ones(1, 128)
+    low, high = (0.08, 0.15), (0.25, 0.45)  # cycles / pixel
+
+    def ratio(image, taper):
+        config = WhiteningFilterConfig(edge_taper=taper)
+        return _band_ratio(
+            config.calculate_whitening_filter(torch.fft.rfft2(image)), low, high
+        )
+
+    reference = ratio(noise, 0.0)
+    assert ratio(noise + ramp, 0.0) < 0.5 * reference  # over-whitened
+    assert ratio(noise + ramp, 0.1) == pytest.approx(reference, rel=0.1)
+    assert ratio(noise, 0.05) == pytest.approx(reference, rel=0.03)
+
+
+def test_whitening_filter_edge_taper_bounds():
+    """The roll-off is a fraction of each half axis."""
+    for bad in (-0.1, 0.6):
+        with pytest.raises(ValueError):
+            WhiteningFilterConfig(edge_taper=bad)
 
 
 def test_phase_randomization_filter_config_default():

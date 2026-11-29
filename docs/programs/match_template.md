@@ -137,6 +137,10 @@ The `whitening_filter.max_freq` field defines the maximum spatial frequency cons
 Similarly, keeping the default `num_freq_bins: null` will choose the number of frequency bins automatically based on input image shape.
 Values between 500-2,000 are generally good for typical cryo-EM images with ~4,000 pixels along each dimension.
 
+The power spectrum is measured after rolling the image off to zero over `edge_taper` (default `0.05`) of each axis at each edge.
+The Fourier transform treats the image as periodic, so a step between opposite edges (an intensity gradient, or a lamella edge or contamination cut by the frame) adds a streak along the frequency axes that inflates the lowest bins and over-whitens them.
+The taper removes it and leaves the spectrum of images without such a step unchanged; set `edge_taper: 0` to measure the image as it is.
+
 #### Bandpass filter
 
 Bandpass filtering is disabled by default but can be turned on by changing `enabled: false` to `enabled: true`.
@@ -149,6 +153,7 @@ preprocessing_filters:
   whitening_filter:
     enabled: true
     do_power_spectrum: true
+    edge_taper: 0.05  # cosine roll-off at each edge before the spectrum (0: none)
     max_freq: 0.5  # In terms of Nyquist frequency
     num_freq_bins: null
   bandpass_filter:
