@@ -204,3 +204,145 @@ if __name__ == "__main__":
     test_reduce_refine_best_zscore_matches_snapshot()
     test_core_refine_template_single_device_runs_in_process()
     test_core_refine_template_multi_device_uses_multiprocess()
+
+
+# ----------------------------------------------------------------------------------
+# Per-particle correlation statistics (local whitening)
+# ----------------------------------------------------------------------------------
+
+
+def _small_refine_case(seed: int = 0) -> dict:
+    """A 16^3 random template and a 24 px box holding its projection plus noise."""
+    import pandas as pd  # pylint: disable=import-outside-toplevel
+
+    from leopard_em.utils.ctf_utils import (  # pylint: disable=import-outside-toplevel
+        _setup_ctf_kwargs_from_particle_stack,
+    )
+    from leopard_em.utils.fourier_slice import (  # pylint: disable=import-outside-toplevel
+        volume_to_rfft_fourier_slice,
+    )
+
+    gen = torch.Generator().manual_seed(seed)
+    volume = torch.randn(16, 16, 16, generator=gen)
+    template_dft = volume_to_rfft_fourier_slice(volume)
+    df = pd.DataFrame(
+        {
+            "voltage": [300.0],
+            "spherical_aberration": [2.7],
+            "amplitude_contrast_ratio": [0.07],
+            "phase_shift": [0.0],
+            "ctf_B_factor": [0.0],
+            "refined_pixel_size": [1.0],
+            "mag_matrix": [None],
+            "even_zernikes": [None],
+            "odd_zernikes": [None],
+        }
+    )
+    ctf_kwargs = _setup_ctf_kwargs_from_particle_stack(df, template_shape=(16, 16))
+    image = torch.randn(24, 24, generator=gen)
+    image[4:20, 4:20] += 0.5 * volume.sum(dim=0)  # a projection along z, roughly
+    return {
+        "particle_image_dft": torch.fft.rfftn(image),
+        "template_dft": template_dft,
+        "defocus_u": 5000.0,
+        "defocus_v": 5000.0,
+        "defocus_angle": 0.0,
+        "ctf_kwargs": ctf_kwargs,
+        "projective_filter": torch.ones(16, 9),
+    }
+
+
+def test_null_orientation_euler_angles_reproducible_and_uniform():
+    """A fixed seed repeats the draw, which averages to no preferred orientation."""
+    # pylint: disable=import-outside-toplevel
+    import roma
+
+    from leopard_em.backend.core_refine_template import null_orientation_euler_angles
+    from leopard_em.backend.utils import EULER_ANGLE_FMT
+
+    a = null_orientation_euler_angles(4096)
+    assert a.shape == (4096, 3) and a.dtype == torch.float32
+    torch.testing.assert_close(a, null_orientation_euler_angles(4096))
+    assert not torch.allclose(a, null_orientation_euler_angles(4096, seed=1))
+    mean_rotation = roma.euler_to_rotmat(EULER_ANGLE_FMT, a, degrees=True).mean(dim=0)
+    assert mean_rotation.abs().max() < 0.05  # E[R] = 0 for a uniform draw
+
+
+def test_local_correlation_statistics_are_the_pooled_moments():
+    """Mean and std over the null orientations and the correlation window."""
+    # pylint: disable=import-outside-toplevel
+    from leopard_em.backend.core_refine_template import (
+        _iter_refine_particle_correlation_batches,
+        local_correlation_statistics,
+        null_orientation_euler_angles,
+    )
+
+    case = _small_refine_case()
+    angles = null_orientation_euler_angles(40)
+    mean, std = local_correlation_statistics(
+        null_euler_angles=angles, batch_size=7, **case
+    )
+    corr = torch.cat(
+        [
+            c.reshape(-1, h, w)
+            for _, _, c, h, w in _iter_refine_particle_correlation_batches(
+                euler_angles=torch.zeros(3),
+                euler_angle_offsets=angles,
+                defocus_offsets=torch.zeros(1),
+                pixel_size_offsets=torch.zeros(1),
+                batch_size=40,
+                **case,
+            )
+        ]
+    )
+    assert corr.shape[0] == 40 and mean.shape == std.shape == (9, 9)
+    torch.testing.assert_close(mean, torch.full((9, 9), corr.mean().item()))
+    torch.testing.assert_close(
+        std, torch.full((9, 9), corr.std(correction=0).item()), rtol=1e-4, atol=1e-6
+    )
+    with pytest.raises(ValueError):
+        local_correlation_statistics(null_euler_angles=angles[:1], **case)
+
+
+def test_local_statistics_make_refined_z_independent_of_the_box_scale():
+    """A box filtered on its own correlates on its own scale (e.g. a region whose
+    spectrum differs from the micrograph's). With the search's statistics its z-score
+    follows that scale; with statistics recomputed from the box it does not."""
+    # pylint: disable=import-outside-toplevel
+    from leopard_em.backend.core_refine_template import (
+        _core_refine_template_single_thread,
+        null_orientation_euler_angles,
+    )
+
+    case = _small_refine_case()
+    common = {
+        "template_dft": case["template_dft"],
+        "euler_angles": torch.zeros(3),
+        "euler_angle_offsets": torch.zeros(1, 3),
+        "defocus_u": case["defocus_u"],
+        "defocus_v": case["defocus_v"],
+        "defocus_angle": case["defocus_angle"],
+        "defocus_offsets": torch.zeros(1),
+        "pixel_size_offsets": torch.zeros(1),
+        "corr_mean": torch.zeros(9, 9),
+        "corr_std": torch.full((9, 9), 0.5),
+        "ctf_kwargs": case["ctf_kwargs"],
+        "projective_filter": case["projective_filter"],
+        "batch_size": 8,
+    }
+    angles = null_orientation_euler_angles(256)
+    z = {}
+    for scale in (1.0, 3.0):
+        image = scale * case["particle_image_dft"]
+        z[("search", scale)] = float(
+            _core_refine_template_single_thread(particle_image_dft=image, **common)[
+                "max_z_score"
+            ]
+        )
+        z[("local", scale)] = float(
+            _core_refine_template_single_thread(
+                particle_image_dft=image, null_euler_angles=angles, **common
+            )["max_z_score"]
+        )
+    assert z[("search", 3.0)] == pytest.approx(3.0 * z[("search", 1.0)], rel=1e-4)
+    assert z[("local", 3.0)] == pytest.approx(z[("local", 1.0)], rel=1e-4)

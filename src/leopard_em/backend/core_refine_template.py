@@ -144,6 +144,7 @@ def core_refine_template(
     batch_size: int = 32,
     num_cuda_streams: int = 1,
     mag_matrix: torch.Tensor | None = None,
+    null_euler_angles: torch.Tensor | None = None,  # (r, 3)
 ) -> dict[str, torch.Tensor]:
     """Core function to refine orientations and defoci of a set of particles.
 
@@ -191,6 +192,15 @@ def core_refine_template(
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). If None,
         no magnification transform is applied. Default is None.
+    null_euler_angles : torch.Tensor | None, optional
+        Orientations (ZYZ Euler angles in degrees, shape (r, 3)) used to recompute
+        each particle's correlation mean and standard deviation from its own filtered
+        image, pooled over the correlation window (see
+        :func:`local_correlation_statistics`), in place of ``corr_mean`` and
+        ``corr_std``. Needed when the particle images are filtered per particle
+        (local whitening): the search's statistics were measured under the
+        micrograph's filters, so they no longer match the correlation's scale. If
+        None (default), ``corr_mean`` and ``corr_std`` are used.
 
     Returns
     -------
@@ -223,6 +233,7 @@ def core_refine_template(
         devices=device,
         num_cuda_streams=num_cuda_streams,
         mag_matrix=mag_matrix,
+        null_euler_angles=null_euler_angles,
     )
 
     # Runs in-process for a single device, one spawned process per device otherwise
@@ -320,6 +331,7 @@ def construct_multi_gpu_refine_template_kwargs(
     devices: list[torch.device],
     num_cuda_streams: int,
     mag_matrix: torch.Tensor | None = None,
+    null_euler_angles: torch.Tensor | None = None,
 ) -> list[dict]:
     """Split particle stack between requested devices.
 
@@ -360,6 +372,9 @@ def construct_multi_gpu_refine_template_kwargs(
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). If None,
         no magnification transform is applied. Default is None.
+    null_euler_angles : torch.Tensor | None, optional
+        Orientations for per-particle correlation statistics (shared by every
+        device); see :func:`core_refine_template`. Default is None.
 
     Returns
     -------
@@ -424,6 +439,9 @@ def construct_multi_gpu_refine_template_kwargs(
             "num_cuda_streams": num_cuda_streams,
             "device": device,
             "mag_matrix": mag_matrix.cpu() if mag_matrix is not None else None,
+            "null_euler_angles": (
+                null_euler_angles.cpu() if null_euler_angles is not None else None
+            ),
         }
 
         kwargs_per_device.append(kwargs)
@@ -454,6 +472,7 @@ def _core_refine_template_single_gpu(
     device: torch.device,
     num_cuda_streams: int = 1,
     mag_matrix: torch.Tensor | None = None,
+    null_euler_angles: torch.Tensor | None = None,
 ) -> None:
     """Run refine template on a subset of particles on a single GPU.
 
@@ -500,6 +519,9 @@ def _core_refine_template_single_gpu(
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). If None,
         no magnification transform is applied. Default is None.
+    null_euler_angles : torch.Tensor | None, optional
+        Orientations for per-particle correlation statistics; see
+        :func:`core_refine_template`. Default is None.
     """
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -523,6 +545,9 @@ def _core_refine_template_single_gpu(
         projective_filters,
         mag_matrix,
     )
+
+    if null_euler_angles is not None:
+        null_euler_angles = null_euler_angles.to(device)
 
     num_particles = refine_stack.particle_stack_dft.shape[0]
     pbar_iter = _tqdm_for_refine_particle_loop(
@@ -561,6 +586,7 @@ def _core_refine_template_single_gpu(
                 projective_filter=refine_stack.projective_filters[i],
                 batch_size=batch_size,
                 mag_matrix=refine_stack.mag_matrix,
+                null_euler_angles=null_euler_angles,
             )
             refined_statistics.append(refined_stats)
 
@@ -736,6 +762,127 @@ def _iter_refine_particle_correlation_batches(
         )
 
 
+def null_orientation_euler_angles(num: int, seed: int = 0) -> torch.Tensor:
+    """Orientations drawn uniformly over SO(3), as Euler angles for refine.
+
+    Parameters
+    ----------
+    num : int
+        Number of orientations.
+    seed : int, optional
+        Seed of the draw, so that a refine is reproducible. Default is 0.
+
+    Returns
+    -------
+    torch.Tensor
+        ``(num, 3)`` float32 Euler angles (``EULER_ANGLE_FMT``, degrees).
+    """
+    generator = torch.Generator().manual_seed(seed)
+    quaternions = torch.randn(num, 4, generator=generator, dtype=torch.float64)
+    quaternions = quaternions / quaternions.norm(dim=-1, keepdim=True)
+    rotmats = roma.unitquat_to_rotmat(quaternions)
+    return roma.rotmat_to_euler(EULER_ANGLE_FMT, rotmats, degrees=True).float()
+
+
+def local_correlation_statistics(
+    particle_image_dft: torch.Tensor,
+    template_dft: torch.Tensor,
+    null_euler_angles: torch.Tensor,
+    defocus_u: float,
+    defocus_v: float,
+    defocus_angle: float,
+    ctf_kwargs: dict,
+    projective_filter: torch.Tensor,
+    batch_size: int = 32,
+    mag_matrix: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Correlation mean and standard deviation of one particle under its own filters.
+
+    The filtered particle image is cross-correlated with the template at every
+    orientation in ``null_euler_angles``, at the particle's defocus and through the
+    same projective filter and projection normalization as the refinement. The mean
+    and standard deviation are then taken over those orientations and over every
+    position of the valid cross-correlation window.
+
+    Use this when the particle images are filtered per particle (local whitening).
+    The search's per-pixel statistics were measured under the micrograph's filters,
+    and a box whose own spectrum differs from the micrograph's correlates on another
+    scale, which would otherwise inflate or deflate its z-score. Local whitening
+    flattens each box, so its noise level is one number per particle.
+
+    Pooling over the window matters. The search's per-pixel statistics come from
+    every orientation it searched. A per-pixel estimate from a few hundred or
+    thousand null orientations scatters by a few percent from pixel to pixel, and
+    refinement keeps the best z over the window, so it would favor the positions
+    where the standard deviation came out low.
+
+    Parameters
+    ----------
+    particle_image_dft : torch.Tensor
+        The filtered, real-Fourier transformed particle image. Shape of (H, W).
+    template_dft : torch.Tensor
+        The template volume (real-Fourier transformed and fftshifted).
+    null_euler_angles : torch.Tensor
+        Orientations to average over, ``(r, 3)`` Euler angles in degrees
+        (e.g. :func:`null_orientation_euler_angles`).
+    defocus_u, defocus_v, defocus_angle : float
+        The particle's defocus and astigmatism angle.
+    ctf_kwargs : dict
+        Keyword arguments of the CTF calculation.
+    projective_filter : torch.Tensor
+        The particle's projective filter. Shape of (h, w).
+    batch_size : int, optional
+        Orientations per cross-correlation batch. Default is 32.
+    mag_matrix : torch.Tensor | None, optional
+        Anisotropic magnification matrix of shape (2, 2). Default is None.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        Mean and standard deviation, each broadcast to the window's shape
+        (H - h + 1, W - w + 1).
+    """
+    device = particle_image_dft.device
+    zero = torch.zeros(1, device=device)
+    batches = _iter_refine_particle_correlation_batches(
+        particle_image_dft=particle_image_dft,
+        template_dft=template_dft,
+        euler_angles=torch.zeros(3, device=device),
+        euler_angle_offsets=null_euler_angles.to(device),
+        defocus_u=defocus_u,
+        defocus_v=defocus_v,
+        defocus_angle=defocus_angle,
+        defocus_offsets=zero,
+        pixel_size_offsets=zero,
+        ctf_kwargs=ctf_kwargs,
+        projective_filter=projective_filter,
+        batch_size=batch_size,
+        mag_matrix=mag_matrix,
+    )
+    total = torch.zeros((), dtype=torch.float64, device=device)
+    total_sq = torch.zeros((), dtype=torch.float64, device=device)
+    count = 0
+    orientations = 0
+    shape = (1, 1)
+    for _, angles, cross_correlation, crop_h, crop_w in batches:
+        values = cross_correlation.to(torch.float64)
+        total += values.sum()
+        total_sq += values.square().sum()
+        count += values.numel()
+        orientations += len(angles)
+        shape = (crop_h, crop_w)
+    if orientations < 2:
+        raise ValueError("null_euler_angles must hold at least two orientations")
+    mean = total / count
+    std = (total_sq / count - mean.square()).clamp(min=0.0).sqrt()
+    if not std > 0:  # e.g. an all-zero box: z = 0, not inf
+        std = torch.full_like(std, float("inf"))
+    return (
+        mean.float().expand(shape).clone(),
+        std.float().expand(shape).clone(),
+    )
+
+
 def _reduce_refine_best_zscore(
     correlation_batches: Iterator[tuple[int, torch.Tensor, torch.Tensor, int, int]],
     corr_mean: torch.Tensor,
@@ -817,6 +964,7 @@ def _core_refine_template_single_thread(
     projective_filter: torch.Tensor,
     batch_size: int = 32,
     mag_matrix: torch.Tensor | None = None,
+    null_euler_angles: torch.Tensor | None = None,
 ) -> dict[str, float | int]:
     """Run the single-threaded core refine template function.
 
@@ -856,12 +1004,30 @@ def _core_refine_template_single_thread(
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). If None,
         no magnification transform is applied. Default is None.
+    null_euler_angles : torch.Tensor | None, optional
+        If given, ``corr_mean`` and ``corr_std`` are replaced by the particle's own
+        statistics over these orientations (:func:`local_correlation_statistics`).
+        Default is None.
 
     Returns
     -------
     dict[str, float | int]
         The refined statistics for the particle.
     """
+    if null_euler_angles is not None:
+        corr_mean, corr_std = local_correlation_statistics(
+            particle_image_dft=particle_image_dft,
+            template_dft=template_dft,
+            null_euler_angles=null_euler_angles,
+            defocus_u=defocus_u,
+            defocus_v=defocus_v,
+            defocus_angle=defocus_angle,
+            ctf_kwargs=ctf_kwargs,
+            projective_filter=projective_filter,
+            batch_size=batch_size,
+            mag_matrix=mag_matrix,
+        )
+
     correlation_batches = _iter_refine_particle_correlation_batches(
         particle_image_dft=particle_image_dft,
         template_dft=template_dft,
