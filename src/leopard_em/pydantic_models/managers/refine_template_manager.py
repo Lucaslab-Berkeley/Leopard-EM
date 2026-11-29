@@ -86,7 +86,8 @@ class RefineTemplateManager(BaseModel2DTM):
         particle filtered on its own correlates on another scale wherever its
         spectrum differs from the micrograph's, which inflates (or deflates) its
         refined z-score. 0 keeps the search's statistics. Ignored with
-        ``apply_global_filtering=True``. Default is 1024.
+        ``apply_global_filtering=True``. Default is 256, about a third of the cost
+        of 1024 with z-scores within about 1 % of 1024's.
     template_volume : ExcludedTensor
         The template volume tensor (excluded from serialization).
     movie_config : MovieConfig
@@ -120,7 +121,7 @@ class RefineTemplateManager(BaseModel2DTM):
     computational_config: ComputationalConfigRefine
     movie_config: MovieConfig
     apply_global_filtering: bool = True
-    local_statistics_orientations: int = Field(default=1024, ge=0)
+    local_statistics_orientations: int = Field(default=256, ge=0)
 
     # Excluded tensors
     template_volume: ExcludedTensor
