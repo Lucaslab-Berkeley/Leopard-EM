@@ -90,10 +90,11 @@ class _ParticleStackBase(BaseModel2DTM):
         from installed package metadata; preserved as-recorded when loading from
         a file.
     extracted_box_size : tuple[int, int]
-        Size of extracted particle boxes in pixels (height, width).
+        Size of extracted particle boxes in pixels (height, width). Must be square;
+        odd sizes are allowed.
     original_template_size : tuple[int, int]
         Size of the template used during template matching (height, width).
-        Must be smaller than or equal to ``extracted_box_size``.
+        Must be square and smaller than or equal to ``extracted_box_size``.
     global_whitening_applied : bool
         True if whitening was computed from and applied to the full micrograph
         before particle extraction.
@@ -148,6 +149,19 @@ class _ParticleStackBase(BaseModel2DTM):
     # Image and statistics tensors (excluded from YAML/JSON serialization)
     image_stack: ExcludedTensor
     local_stats: ExcludedTensorDict
+
+    @pydantic.field_validator("extracted_box_size", "original_template_size")  # type: ignore[misc]
+    @classmethod
+    def _require_square(
+        cls, size: tuple[int, int], info: pydantic.ValidationInfo
+    ) -> tuple[int, int]:
+        """Reject non-square sizes; refine and related programs assume square boxes."""
+        if size[0] != size[1]:
+            raise ValueError(
+                f"{info.field_name} must be square (height == width), got "
+                f"{tuple(size)}."
+            )
+        return size
 
     def __init__(self, skip_df_load: bool = False, **data: Any):
         """Initialize the particle stack.
