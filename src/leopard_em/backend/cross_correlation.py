@@ -23,6 +23,36 @@ def _image_shape_from_rfft(image_dft: torch.Tensor) -> tuple[int, int]:
     return (int(image_dft.shape[-2]), 2 * (int(image_dft.shape[-1]) - 1))
 
 
+def square_image_shape_from_rfft(image_dft: torch.Tensor) -> tuple[int, int]:
+    """Real-space ``(H, H)`` of a square image from its ``(H, H // 2 + 1)`` RFFT.
+
+    The RFFT width alone can't tell an even width from the odd width one larger, so
+    this uses the height. Particle boxes are square, so this holds for odd sizes too.
+
+    Parameters
+    ----------
+    image_dft : torch.Tensor
+        RFFT of one or more square images, shape ``(..., H, H // 2 + 1)``.
+
+    Returns
+    -------
+    tuple[int, int]
+        The real-space ``(H, H)``.
+
+    Raises
+    ------
+    ValueError
+        If the RFFT shape is not that of a square image.
+    """
+    height, rfft_width = int(image_dft.shape[-2]), int(image_dft.shape[-1])
+    if rfft_width != height // 2 + 1:
+        raise ValueError(
+            "Particle images must be square: expected an RFFT of shape "
+            f"(..., {height}, {height // 2 + 1}), got (..., {height}, {rfft_width})."
+        )
+    return height, height
+
+
 # pylint: disable=too-many-locals,E1102
 def do_streamed_orientation_cross_correlate(
     image_dft: torch.Tensor,
@@ -310,12 +340,15 @@ def do_batched_orientation_cross_correlate(
             if requires_grad:
                 # Don't use out= parameter to preserve autograd
                 cross_correlation[k, j, ...] = torch.fft.irfftn(
-                    projections_dft, dim=(-2, -1)
+                    projections_dft, dim=(-2, -1), s=image_shape_real
                 )
             else:
                 # Use out= parameter for memory efficiency
                 torch.fft.irfftn(
-                    projections_dft, dim=(-2, -1), out=cross_correlation[k, j, ...]
+                    projections_dft,
+                    dim=(-2, -1),
+                    s=image_shape_real,
+                    out=cross_correlation[k, j, ...],
                 )
 
     return cross_correlation
@@ -414,7 +447,9 @@ def do_batched_orientation_cross_correlate_cpu(
 
     # Cross correlation step by element-wise multiplication
     projections_dft = image_dft[None, None, None, ...] * projections_dft.conj()
-    cross_correlation = torch.fft.irfftn(projections_dft, dim=(-2, -1))
+    cross_correlation = torch.fft.irfftn(
+        projections_dft, dim=(-2, -1), s=image_shape_real
+    )
 
     return cross_correlation
 

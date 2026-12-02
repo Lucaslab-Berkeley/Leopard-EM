@@ -16,6 +16,7 @@ from torch_fourier_slice import extract_central_slices_rfft_3d, transform_slice_
 from leopard_em.backend.cross_correlation import (
     do_batched_orientation_cross_correlate,
     do_batched_orientation_cross_correlate_cpu,
+    square_image_shape_from_rfft,
 )
 from leopard_em.backend.distributed import run_device_jobs
 from leopard_em.backend.utils import (
@@ -201,6 +202,10 @@ def core_refine_template(
     if isinstance(device, torch.device):
         device = [device]
 
+    # Shape information for offset calculations (raises for non-square images)
+    img_h, _ = square_image_shape_from_rfft(particle_stack_dft)
+    template_h = template_dft.shape[1]
+
     ###########################################
     ### Split particle stack across devices ###
     ###########################################
@@ -235,13 +240,6 @@ def core_refine_template(
     for dev in device:
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
-
-    # Shape information for offset calculations
-    _, img_h, img_w = particle_stack_dft.shape
-    _, template_h, template_w = template_dft.shape
-    # account for RFFT
-    img_w = 2 * (img_w - 1)
-    template_w = 2 * (template_w - 1)
 
     ordered_results = [results[k] for k in sorted(results.keys(), key=int)]
 
@@ -285,9 +283,11 @@ def core_refine_template(
     refined_pos_x = refined_pos_x[sort_indices]
     angle_idx = angle_idx[sort_indices]
 
-    # Offset refined_pos_{x,y} by the extracted box size (same as original)
-    refined_pos_y -= (img_h - template_h + 1) // 2
-    refined_pos_x -= (img_w - template_w + 1) // 2
+    # Offsets relative to the input position, which sits `margin` pixels into the
+    # valid region (boxes are cropped from `pos - margin`, see ParticleBoxGeometry)
+    margin = (img_h - template_h) // 2
+    refined_pos_y -= margin
+    refined_pos_x -= margin
 
     return {
         "refined_cross_correlation": refined_cross_correlation,
@@ -665,9 +665,8 @@ def _iter_refine_particle_correlation_batches(
     Only correlations are computed here, z-score normalization must happen externally to
     this function.
     """
-    img_h, img_w = particle_image_dft.shape
+    img_h, img_w = square_image_shape_from_rfft(particle_image_dft)
     _, template_h, template_w = template_dft.shape
-    img_w = 2 * (img_w - 1)
     template_w = 2 * (template_w - 1)
     crop_h = img_h - template_h + 1
     crop_w = img_w - template_w + 1
@@ -714,6 +713,7 @@ def _iter_refine_particle_correlation_batches(
                 projective_filters=combined_projective_filter,
                 apply_normalization=apply_projection_normalization,
                 mag_matrix=mag_matrix,
+                image_shape_real=(img_h, img_w),
             )
         else:
             cross_correlation = do_batched_orientation_cross_correlate_cpu(
@@ -723,6 +723,7 @@ def _iter_refine_particle_correlation_batches(
                 projective_filters=combined_projective_filter,
                 apply_normalization=apply_projection_normalization,
                 mag_matrix=mag_matrix,
+                image_shape_real=(img_h, img_w),
             )
 
         cross_correlation = cross_correlation[..., :crop_h, :crop_w]
@@ -942,10 +943,10 @@ def cross_correlate_particle_stack(
     """
     # Helpful constants for later use
     device = particle_stack_dft.device
-    num_particles, image_h, image_w = particle_stack_dft.shape
+    num_particles = particle_stack_dft.shape[0]
+    image_h, image_w = square_image_shape_from_rfft(particle_stack_dft)
     _, template_h, template_w = template_dft.shape
     # account for RFFT
-    image_w = 2 * (image_w - 1)
     template_w = 2 * (template_w - 1)
 
     if batch_size == -1:
@@ -1003,7 +1004,9 @@ def cross_correlate_particle_stack(
             projections, dim=(-2, -1), s=(image_h, image_w)
         )
         projections_dft = batch_particles_dft * projections_dft.conj()
-        cross_correlation = torch.fft.irfftn(projections_dft, dim=(-2, -1))
+        cross_correlation = torch.fft.irfftn(
+            projections_dft, dim=(-2, -1), s=(image_h, image_w)
+        )
 
         # Handle the output shape
         cross_correlation = handle_correlation_mode(
