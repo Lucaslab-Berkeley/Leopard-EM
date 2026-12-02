@@ -46,7 +46,8 @@ The next two fields are `extracted_box_size` and `original_template_size` which 
 Set the `original_template_size` field to the same shape as the simulated volume, that is if the 3D mrc file for the reference template is of shape \( (512, 512, 512) \), then this filed should be `original_template_size: [512, 512]`.
 
 We use `extracted_box_size` to allow for some padding around the particle which permits some flexibility in particle location during the refinement step.
-Note that the extracted box shape *must* be larger than the original template size and an even integer.
+Note that the extracted box *must* be square and larger than the original template size.
+Odd sizes work too; the extra row and column then go below and to the right of the particle, so the search reaches one pixel further down and right than up and left.
 Values around 4-24 pixels larger than the original template size are advised, and going larger can start to slow down computation without providing any sensitivity benefit.
 
 The particle stack block should look something like the following.

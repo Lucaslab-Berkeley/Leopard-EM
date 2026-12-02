@@ -15,6 +15,7 @@ from leopard_em.backend.core_refine_template import (
 )
 from leopard_em.backend.cross_correlation import (
     do_batched_orientation_cross_correlate,
+    square_image_shape_from_rfft,
 )
 from leopard_em.backend.utils import EULER_ANGLE_FMT, combine_euler_angles
 from leopard_em.utils.ctf_utils import (
@@ -146,11 +147,8 @@ def core_differentiable_refine(
         results[device_id] = result_dict[device_id]
 
     # Shape information for offset calculations
-    _, img_h, img_w = particle_stack_dft.shape
-    _, template_h, template_w = template_dft.shape
-    # account for RFFT
-    img_w = 2 * (img_w - 1)
-    template_w = 2 * (template_w - 1)
+    img_h, _ = square_image_shape_from_rfft(particle_stack_dft)
+    template_h = template_dft.shape[1]
 
     # Concatenate results from all devices
     refined_cross_correlation = torch.cat(
@@ -184,9 +182,11 @@ def core_differentiable_refine(
     refined_pos_x = refined_pos_x[sort_indices]
     angle_idx = angle_idx[sort_indices]
 
-    # Offset refined_pos_{x,y} by the extracted box size (same as original)
-    refined_pos_y -= (img_h - template_h + 1) // 2
-    refined_pos_x -= (img_w - template_w + 1) // 2
+    # Offsets relative to the input position, which sits `margin` pixels into the
+    # valid region (boxes are cropped from `pos - margin`, see ParticleBoxGeometry)
+    margin = (img_h - template_h) // 2
+    refined_pos_y -= margin
+    refined_pos_x -= margin
 
     return {
         "refined_cross_correlation": refined_cross_correlation,
@@ -295,11 +295,7 @@ def _core_refine_template_single_gpu(
     ### Setup constants and progress bar ###
     ########################################
 
-    num_particles, _, img_w = particle_stack_dft.shape
-    _, _, template_w = template_dft.shape
-    # account for RFFT
-    img_w = 2 * (img_w - 1)
-    template_w = 2 * (template_w - 1)
+    num_particles = particle_stack_dft.shape[0]
 
     # tqdm progress bar
     pbar_iter = tqdm.tqdm(
@@ -506,10 +502,9 @@ def _core_refine_template_single_thread(
         The refined statistics for the particle. Most values are tensors to preserve
         gradients, except angle_idx which is an integer index.
     """
-    img_h, img_w = particle_image_dft.shape
+    img_h, img_w = square_image_shape_from_rfft(particle_image_dft)
     _, template_h, template_w = template_dft.shape
     # account for RFFT
-    img_w = 2 * (img_w - 1)
     template_w = 2 * (template_w - 1)
     # valid crop shape
     crop_h = img_h - template_h + 1
@@ -603,6 +598,7 @@ def _core_refine_template_single_thread(
             projective_filters=combined_projective_filter,
             requires_grad=True,
             mag_matrix=mag_matrix,
+            image_shape_real=(img_h, img_w),
         )
 
         cross_correlation = cross_correlation[..., :crop_h, :crop_w]  # valid crop
