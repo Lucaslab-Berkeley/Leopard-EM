@@ -57,12 +57,9 @@ from .match_template import (
 from .moments import (
     NullMoments,
     RadialBins,
-    SliceRings,
     TemplateMoments,
     bin_correlations,
     bin_power_maps,
-    central_slices,
-    filtered_projections,
     local_bin_cross_power,
     local_bin_power,
     mean_maps,
@@ -70,10 +67,8 @@ from .moments import (
     null_moments,
     place_centred,
     projection_scale,
-    random_slice_rings,
     rotational_average,
     shift_offsets,
-    slice_rings,
     statistics_maps,
     template_moments,
 )
@@ -88,6 +83,13 @@ from .refine import (
     window_covariance,
 )
 from .refine_template import predict_refine_template_null, refine_window
+from .slices import (
+    SliceRings,
+    central_slices,
+    filtered_projections,
+    random_slice_rings,
+    slice_rings,
+)
 
 __all__ = [
     "AnalyticNullPrediction",

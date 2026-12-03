@@ -81,6 +81,26 @@ def _plane_axis(
     return r1, r2, sided
 
 
+def _mean_tail(
+    density: np.ndarray, grid: np.ndarray, step: float, scaled: np.ndarray
+) -> np.ndarray:
+    """Mean over points of the tail integral of ``density`` above each threshold.
+
+    ``density`` (S, Z) on ``grid``; ``scaled`` (S, T) thresholds per point. The tail
+    from each grid value to the top is a trapezoid sum, interpolated at the
+    thresholds.
+    """
+    pieces = (density[:, 1:] + density[:, :-1]) / 2 * step
+    tail = np.concatenate(
+        [np.cumsum(pieces[:, ::-1], axis=1)[:, ::-1], np.zeros((density.shape[0], 1))],
+        axis=1,
+    )
+    total = np.zeros(scaled.shape[1], dtype=float)
+    for i in range(density.shape[0]):
+        total += np.interp(scaled[i], grid, tail[i])
+    return total / density.shape[0]
+
+
 def lattice_maxima_rate(
     samples: LatticeSamples,
     n_points: float,
@@ -129,18 +149,9 @@ def lattice_maxima_rate(
         prod *= _axis_probability(
             grid, r1.reshape(-1), r2.reshape(-1), sided.reshape(-1)
         )
-    density = pdf[None, :] * prod
-    # Tail integral from each z to the top of the grid (trapezoid rule)
-    pieces = (density[:, 1:] + density[:, :-1]) / 2 * step
-    tail = np.concatenate(
-        [np.cumsum(pieces[:, ::-1], axis=1)[:, ::-1], np.zeros((k * n_planes, 1))],
-        axis=1,
-    )
     scaled = np.asarray(thresholds, float)[None, :] / np.sqrt(v.reshape(-1))[:, None]
-    total = np.zeros(np.asarray(thresholds).shape, dtype=float)
-    for i in range(k * n_planes):
-        total += np.interp(scaled[i], grid, tail[i])
-    return n_points * total / (k * n_planes)
+    total = _mean_tail(pdf[None, :] * prod, grid, step, scaled)
+    return n_points * total
 
 
 def crowding_correction(
