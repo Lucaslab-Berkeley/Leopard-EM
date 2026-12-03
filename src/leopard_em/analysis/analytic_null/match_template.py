@@ -33,7 +33,14 @@ from .field import (
     estimate_mean_template,
     sample_lattice,
 )
+from .filtered import (
+    FilteredNull,
+    estimate_kappa_bins,
+    estimate_mean_template_bins,
+    sample_lattice_bins,
+)
 from .lattice import AnalyticNullPrediction, predict_null_rate
+from .moments import RadialBins, TemplateMoments, statistics_maps, template_moments
 
 DEFAULT_THRESHOLDS = np.round(np.arange(2.0, 10.0, 0.01), 3)
 
@@ -172,12 +179,13 @@ class _LeopardSearch:  # pylint: disable=too-many-instance-attributes
             device
         )
 
-    def project_rotations(
+    def real_projections(
         self, rotations: torch.Tensor, filters: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """Lag-grid projections (planes, n, Ly, Lx // 2 + 1) of rotation matrices.
+        """Normalised real-space projections (planes, n, h, w), centred.
 
-        ``filters`` (1, planes, h, w // 2 + 1) default to the search's own.
+        As the search correlates them. ``filters`` (1, planes, h, w // 2 + 1) default to
+        the search's own.
         """
         p = project_filtered_templates(
             self.template_dft,
@@ -185,8 +193,16 @@ class _LeopardSearch:  # pylint: disable=too-many-instance-attributes
             self.filters if filters is None else filters,
             self.mag_matrix,
         )[0]
-        p = normalize_template_projection(p, self.box, self.image_shape)
-        return self.weighting.transform(p)
+        return normalize_template_projection(p, self.box, self.image_shape)
+
+    def project_rotations(
+        self, rotations: torch.Tensor, filters: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Lag-grid projections (planes, n, Ly, Lx // 2 + 1) of rotation matrices.
+
+        ``filters`` (1, planes, h, w // 2 + 1) default to the search's own.
+        """
+        return self.weighting.transform(self.real_projections(rotations, filters))
 
     def project(self, rows: np.ndarray) -> torch.Tensor:
         """Lag-grid projections (planes, n, Ly, Lx // 2 + 1) of ZYZ Euler rows."""
@@ -194,14 +210,22 @@ class _LeopardSearch:  # pylint: disable=too-many-instance-attributes
         rot = roma.euler_to_rotmat("ZYZ", angles.to(self.device), degrees=True)
         return self.project_rotations(rot)
 
+    def mean_template_rows(
+        self, rng: np.random.Generator, n_mean_samples: int
+    ) -> Iterator[np.ndarray]:
+        """Batches of ``n_mean_samples`` random orientations for the mean template."""
+        sub = max(1, 16 // self.n_planes)
+        n_mean = min(n_mean_samples, len(self.euler))
+        rows = self.euler[rng.choice(len(self.euler), size=n_mean, replace=False)]
+        return _batches(rows, sub)
+
     def mean_template(
         self, rng: np.random.Generator, n_mean_samples: int
     ) -> MeanTemplate:
         """The mean projection over ``n_mean_samples`` random orientations."""
-        sub = max(1, 16 // self.n_planes)
-        n_mean = min(n_mean_samples, len(self.euler))
-        rows = self.euler[rng.choice(len(self.euler), size=n_mean, replace=False)]
-        return estimate_mean_template(self.project, self.weighting, _batches(rows, sub))
+        return estimate_mean_template(
+            self.project, self.weighting, self.mean_template_rows(rng, n_mean_samples)
+        )
 
 
 # pylint: disable=too-many-locals,too-many-arguments
@@ -300,6 +324,208 @@ def predict_match_template_null(
             "n_mean_samples": n_mean,
             "n_kappa_pairs": n_kappa_pairs,
             "n_lattice_samples": k,
+            "seed": seed,
+            "weighting_negative_fraction": weighting.negative_fraction,
+            "seconds": time.time() - start,
+        },
+    )
+
+
+def leopard_template_moments(
+    backend_kwargs: dict[str, Any],
+    *,
+    n_orientations: int = 256,
+    bins: RadialBins | None = None,
+    batch_size: int = 16,
+    seed: int = 0,
+    device: torch.device | str = "cpu",
+) -> TemplateMoments:
+    """The template's per-bin null pieces (:mod:`.moments`) for a match_template search.
+
+    Parameters
+    ----------
+    backend_kwargs : dict[str, Any]
+        The dictionary from ``MatchTemplateManager.make_backend_core_function_kwargs``.
+    n_orientations : int
+        Orientations sampled (without replacement) from the search's grid. Default 256.
+    bins : RadialBins | None
+        Radial bins. Default :meth:`RadialBins.uniform_sqrt` (48 bins).
+    batch_size : int
+        Orientations per batch. Default 16.
+    seed : int
+        Seed for sampling orientations. Default 0.
+    device : torch.device | str
+        Device for the projections. Default "cpu".
+
+    Returns
+    -------
+    TemplateMoments
+    """
+    rng = np.random.default_rng(seed)
+    search = _LeopardSearch(backend_kwargs, device)
+    n = min(n_orientations, len(search.euler))
+    rows = search.euler[rng.choice(len(search.euler), size=n, replace=False)]
+
+    def rotations() -> Iterator[torch.Tensor]:
+        for batch in _batches(rows, batch_size):
+            angles = torch.from_numpy(np.asarray(batch, np.float64)).float()
+            yield roma.euler_to_rotmat("ZYZ", angles.to(device), degrees=True)
+
+    return template_moments(search.real_projections, rotations(), bins)
+
+
+def predict_statistics_maps(
+    backend_kwargs: dict[str, Any],
+    h: np.ndarray | torch.Tensor | None = None,
+    *,
+    moments: TemplateMoments | None = None,
+    device: torch.device | str = "cpu",
+    **moment_kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Predicted per-pixel mean and standard deviation maps of a match_template search.
+
+    In the layout of the search's ``correlation_average`` and ``correlation_variance``
+    maps (the latter is a standard deviation), with no search run.
+
+    Parameters
+    ----------
+    backend_kwargs : dict[str, Any]
+        The dictionary from ``MatchTemplateManager.make_backend_core_function_kwargs``.
+    h : np.ndarray | torch.Tensor | None
+        A radial filter on the template, per bin of ``moments.bins``; None for the
+        search's own template.
+    moments : TemplateMoments | None
+        Precomputed :func:`leopard_template_moments`, to reuse for several filters.
+    device : torch.device | str
+        Device for the computation. Default "cpu".
+    **moment_kwargs : Any
+        Passed to :func:`leopard_template_moments` when ``moments`` is not given.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        Mean and standard deviation maps, float32, on the CPU.
+    """
+    if moments is None:
+        moments = leopard_template_moments(
+            backend_kwargs, device=device, **moment_kwargs
+        )
+    image_dft = backend_kwargs["image_dft"].to(device)
+    image_shape = (int(image_dft.shape[-2]), 2 * (int(image_dft.shape[-1]) - 1))
+    mean, std = statistics_maps(image_dft, image_shape, moments, h)
+    return mean.cpu(), std.cpu()
+
+
+# pylint: disable=too-many-locals,too-many-arguments
+def prepare_filtered_match_template_null(
+    backend_kwargs: dict[str, Any],
+    valid_area: float,
+    bins: RadialBins | None = None,
+    *,
+    mask_radius: float = 10.0,
+    n_mean_samples: int = 3000,
+    n_kappa_pairs: int = 256,
+    n_lattice_samples: int = 32,
+    batch_size: int = 4,
+    thresholds: np.ndarray | None = None,
+    seed: int = 0,
+    device: torch.device | str = "cpu",
+) -> FilteredNull:
+    """:func:`predict_match_template_null`, re-evaluable for radial template filters.
+
+    Samples the same search points as :func:`predict_match_template_null` with the same
+    arguments, but keeps every inner product per radial bin. The result's
+    ``predict(h)`` / ``zscore_cutoff(h)`` give the prediction for the template
+    filtered by ``h`` (per bin of ``bins``), with no new projections; ``predict()``
+    is the unfiltered prediction.
+
+    Parameters
+    ----------
+    backend_kwargs : dict[str, Any]
+        As :func:`predict_match_template_null`.
+    valid_area : float
+        As :func:`predict_match_template_null`.
+    bins : RadialBins | None
+        Radial bins for the filter. Default :meth:`RadialBins.uniform_sqrt` (48 bins).
+    mask_radius : float
+        As :func:`predict_match_template_null`.
+    n_mean_samples : int
+        As :func:`predict_match_template_null`.
+    n_kappa_pairs : int
+        As :func:`predict_match_template_null`.
+    n_lattice_samples : int
+        As :func:`predict_match_template_null`.
+    batch_size : int
+        As :func:`predict_match_template_null`.
+    thresholds : np.ndarray | None
+        As :func:`predict_match_template_null`.
+    seed : int
+        As :func:`predict_match_template_null`.
+    device : torch.device | str
+        As :func:`predict_match_template_null`.
+
+    Returns
+    -------
+    FilteredNull
+    """
+    start = time.time()
+    bins = RadialBins.uniform_sqrt() if bins is None else bins
+    rng = np.random.default_rng(seed)
+    search = _LeopardSearch(backend_kwargs, device)
+    euler, n_planes, weighting = search.euler, search.n_planes, search.weighting
+    index = weighting.bin_index(bins.edges)
+    n_bins = bins.n_bins
+    mean_template = estimate_mean_template_bins(
+        search.project,
+        weighting,
+        search.mean_template_rows(rng, n_mean_samples),
+        index,
+        n_bins,
+    )
+
+    def pairs() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        for _ in range(n_kappa_pairs):
+            a = euler[rng.choice(len(euler), size=batch_size, replace=False)]
+            b = euler[rng.choice(len(euler), size=batch_size, replace=False)]
+            yield a, b
+
+    kappa = estimate_kappa_bins(
+        search.project, weighting, mean_template.mean, pairs(), index, n_bins
+    )
+    grid = _LeopardGrid(euler)
+    k = min(n_lattice_samples, grid.usable.size)
+    lattice_rows = euler[rng.choice(grid.usable, size=k, replace=False)]
+    lattice_batch = batch_size if n_planes > 1 else 2 * batch_size
+    lattice = sample_lattice_bins(
+        search.project,
+        weighting,
+        mean_template.mean,
+        _batches(lattice_rows, lattice_batch),
+        grid.neighbours,
+        index,
+        n_bins,
+    )
+    return FilteredNull(
+        bins=bins,
+        mean_template=mean_template,
+        kappa_bins=kappa,
+        lattice=lattice,
+        n_points=float(valid_area) * len(euler) * n_planes,
+        valid_area=float(valid_area),
+        mask_radius=float(mask_radius),
+        thresholds=DEFAULT_THRESHOLDS if thresholds is None else np.asarray(thresholds),
+        details={
+            "engine": "leopard_em.match_template",
+            "orientations": len(euler),
+            "planes": n_planes,
+            "image_shape": list(search.image_shape),
+            "box_shape": list(search.box),
+            "psi_step": grid.psi_step,
+            "theta_step": grid.theta_step,
+            "n_mean_samples": mean_template.n_orientations,
+            "n_kappa_pairs": n_kappa_pairs,
+            "n_lattice_samples": k,
+            "n_bins": n_bins,
             "seed": seed,
             "weighting_negative_fraction": weighting.negative_fraction,
             "seconds": time.time() - start,

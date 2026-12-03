@@ -81,11 +81,32 @@ def _plane_axis(
     return r1, r2, sided
 
 
+def _mean_tail(
+    density: np.ndarray, grid: np.ndarray, step: float, scaled: np.ndarray
+) -> np.ndarray:
+    """Mean over points of the tail integral of ``density`` above each threshold.
+
+    ``density`` (S, Z) on ``grid``; ``scaled`` (S, T) thresholds per point. The tail
+    from each grid value to the top is a trapezoid sum, interpolated at the
+    thresholds.
+    """
+    pieces = (density[:, 1:] + density[:, :-1]) / 2 * step
+    tail = np.concatenate(
+        [np.cumsum(pieces[:, ::-1], axis=1)[:, ::-1], np.zeros((density.shape[0], 1))],
+        axis=1,
+    )
+    total = np.zeros(scaled.shape[1], dtype=float)
+    for i in range(density.shape[0]):
+        total += np.interp(scaled[i], grid, tail[i])
+    return total / density.shape[0]
+
+
 def lattice_maxima_rate(
     samples: LatticeSamples,
     n_points: float,
     thresholds: np.ndarray,
     variance_scale: float | None = None,
+    z_grid: np.ndarray | None = None,
 ) -> np.ndarray:
     """Expected number of lattice local maxima >= u over the search.
 
@@ -100,6 +121,9 @@ def lattice_maxima_rate(
     variance_scale : float | None
         Mean field variance to normalise the samples' variances by. Default None: the
         samples' own mean (so the mean variance is 1).
+    z_grid : np.ndarray | None
+        Evenly spaced grid the tail is integrated on; it must reach below the
+        lowest scaled threshold. Default 2 to 11 in steps of 0.002.
 
     Returns
     -------
@@ -109,11 +133,13 @@ def lattice_maxima_rate(
     variance = samples.variance
     k, n_planes = variance.shape
     v = variance / (variance.mean() if variance_scale is None else variance_scale)
-    pdf = np.exp(-(Z_GRID**2) / 2) / np.sqrt(2 * np.pi)
-    prod = np.ones((k * n_planes, Z_GRID.size))
+    grid = Z_GRID if z_grid is None else np.asarray(z_grid, float)
+    step = float(grid[1] - grid[0])
+    pdf = np.exp(-(grid**2) / 2) / np.sqrt(2 * np.pi)
+    prod = np.ones((k * n_planes, grid.size))
     for arr in samples.axes.values():
         prod *= _axis_probability(
-            Z_GRID,
+            grid,
             arr[..., 0].reshape(-1),
             arr[..., 1].reshape(-1),
             arr[..., 2].reshape(-1),
@@ -121,20 +147,11 @@ def lattice_maxima_rate(
     r1, r2, sided = _plane_axis(samples.plane_correlation, n_planes)
     if r1.size:
         prod *= _axis_probability(
-            Z_GRID, r1.reshape(-1), r2.reshape(-1), sided.reshape(-1)
+            grid, r1.reshape(-1), r2.reshape(-1), sided.reshape(-1)
         )
-    density = pdf[None, :] * prod
-    # Tail integral from each z to the top of the grid (trapezoid rule)
-    pieces = (density[:, 1:] + density[:, :-1]) / 2 * Z_STEP
-    tail = np.concatenate(
-        [np.cumsum(pieces[:, ::-1], axis=1)[:, ::-1], np.zeros((k * n_planes, 1))],
-        axis=1,
-    )
     scaled = np.asarray(thresholds, float)[None, :] / np.sqrt(v.reshape(-1))[:, None]
-    total = np.zeros(np.asarray(thresholds).shape, dtype=float)
-    for i in range(k * n_planes):
-        total += np.interp(scaled[i], Z_GRID, tail[i])
-    return n_points * total / (k * n_planes)
+    total = _mean_tail(pdf[None, :] * prod, grid, step, scaled)
+    return n_points * total
 
 
 def crowding_correction(
@@ -267,6 +284,7 @@ def predict_null_rate(
     mask_radius: float,
     thresholds: np.ndarray,
     details: dict | None = None,
+    z_grid: np.ndarray | None = None,
 ) -> AnalyticNullPrediction:
     """Combine the three parts into the predicted null peak rate.
 
@@ -288,13 +306,15 @@ def predict_null_rate(
         Thresholds to evaluate.
     details : dict | None
         Extras to keep with the prediction.
+    z_grid : np.ndarray | None
+        Integration grid of :func:`lattice_maxima_rate` (default its own).
 
     Returns
     -------
     AnalyticNullPrediction
     """
     u = np.asarray(thresholds, float)
-    lattice = lattice_maxima_rate(samples, n_points, u)
+    lattice = lattice_maxima_rate(samples, n_points, u, z_grid=z_grid)
     distinct = crowding_correction(lattice, valid_area, mask_radius)
     factor = normalization_factor(kappa[0], u)
     v = samples.variance / samples.variance.mean()

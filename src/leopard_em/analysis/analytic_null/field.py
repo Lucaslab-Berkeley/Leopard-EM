@@ -107,6 +107,40 @@ class PowerWeighting:
         phase = torch.cos(2 * math.pi * (self.ky * dy + self.kx * dx))
         return (self.weights * q.abs() ** 2 * phase).sum(dim=(-2, -1))
 
+    def bin_index(self, edges: Sequence[float] | np.ndarray) -> torch.Tensor:
+        """Radial bin of each lag-grid sample, for bin ``edges`` in cycles / px.
+
+        Frequencies past the last edge fall in the last bin.
+        """
+        k = torch.sqrt(self.ky.double() ** 2 + self.kx.double() ** 2)
+        inner = torch.as_tensor(
+            np.asarray(edges, float)[1:-1], dtype=torch.float64, device=k.device
+        )
+        return torch.bucketize(k.contiguous(), inner, right=True)
+
+    @staticmethod
+    def _per_bin(
+        values: torch.Tensor, index: torch.Tensor, n_bins: int
+    ) -> torch.Tensor:
+        flat = values.double().flatten(-2)
+        out = torch.zeros(
+            (*flat.shape[:-1], n_bins), dtype=torch.float64, device=flat.device
+        )
+        return out.index_add_(-1, index.reshape(-1).to(flat.device), flat)
+
+    def inner_bins(
+        self, a: torch.Tensor, b: torch.Tensor, index: torch.Tensor, n_bins: int
+    ) -> torch.Tensor:
+        """:meth:`inner` split by radial bin, (..., n_bins); the bins sum to it."""
+        return self._per_bin(self.weights * (a * b.conj()).real, index, n_bins)
+
+    def shift_correlation_bins(
+        self, q: torch.Tensor, dy: int, dx: int, index: torch.Tensor, n_bins: int
+    ) -> torch.Tensor:
+        """:meth:`shift_correlation` split by radial bin: (..., n_bins)."""
+        phase = torch.cos(2 * math.pi * (self.ky * dy + self.kx * dx))
+        return self._per_bin(self.weights * q.abs() ** 2 * phase, index, n_bins)
+
 
 @dataclass
 class MeanTemplate:
