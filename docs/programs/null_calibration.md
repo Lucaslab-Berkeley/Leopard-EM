@@ -94,6 +94,52 @@ Counting every local maximum of refinement's fine grid over the whole search ins
 The engine-agnostic part (`leopard_em.analysis.analytic_null.refine`) takes the window's and the search points' projections from the engine, like the rest of the analytic null.
 An engine whose search scores approximate templates (Panther-EM's SVD templates, re-scored exactly by refine_template) also passes the search's own templates of the candidate and its neighbours (`RefinementWindow.own`). The candidate is then conditioned on its search score, refinement's exact window is drawn, and the gain can be negative.
 
+## Null mean and variance, and a template filter
+
+A search's z-score divides each pixel's best correlation by the mean and standard deviation over its hypotheses.
+Both can be computed without the search, and for any radial filter *h* on the template, from pieces per radial frequency bin *b* (`leopard_em.analysis.analytic_null.moments`):
+
+- **Mean.** The correlation is linear in the template, so the mean over hypotheses is the image correlated with the mean projection *M_d* of each defocus plane.
+- **Variance.** Σ_b (*p_d,b* − *m_d,b*) *L_b*(*x*), plus the planes' spread of means. Here *p_d,b* is the projections' mean power per Fourier sample in bin *b*, *m_d,b* the mean projection's, and *L_b*(*x*) the image's bin-*b* power around *x*, weighted by where the projections have energy.
+
+A filter *h* on the template, applied before the search normalises each projection, only rescales these pieces: *p* → *s*² *h_b*² *p* and *M_d* → *s* (*h* ∗ *M_d*), with *s* keeping the projections at unit variance.
+So the pieces are computed once (a few hundred orientations) and recombined for any *h*, with no new projections.
+The analytic null's threshold uses the same idea: every field correlation it needs is a ratio of inner products of projections, and each inner product splits into per-bin terms that scale by *h_b*² (`leopard_em.analysis.analytic_null.filtered`).
+
+```python
+from leopard_em.analysis.analytic_null import (
+    RadialBins,
+    leopard_template_moments,
+    predict_statistics_maps,
+    prepare_filtered_match_template_null,
+)
+
+kwargs = manager.make_backend_core_function_kwargs()
+bins = RadialBins.uniform_sqrt(48)  # cycles / px, uniform in sqrt(|k|)
+moments = leopard_template_moments(kwargs, bins=bins, device="cuda:0")
+h = bins.evaluate(lambda k: np.exp(-20.0 * k**2 / 4), pixel_size)  # k in 1/A
+
+# per-pixel maps, in the layout of correlation_average / correlation_variance
+mean, std = predict_statistics_maps(kwargs, h, moments=moments, device="cuda:0")
+
+# the 1-false-positive threshold for the filtered template
+null = prepare_filtered_match_template_null(kwargs, valid_area, bins, device="cuda:0")
+cut = null.zscore_cutoff(h)  # null.zscore_cutoff() is the unfiltered threshold
+```
+
+For known particles, `local_bin_power`, `mean_pieces` and `null_moments` give the same mean and variance at single positions from a box around each one: multiply the box by `moments.window(box_shape)` before `local_bin_power`, so its power is weighted as the search weights the image. `null_moments` is differentiable in *h*, and `bin_correlations` splits a particle's own correlation by bin, so a particle's z-score under any filter is a few sums.
+
+Unfiltered, the filtered threshold equals the analytic null's from the same samples.
+Each evaluation of `zscore_cutoff(h)` takes a few seconds (the lattice rate's integral); `null.fast()` returns a copy that evaluates only thresholds near the unfiltered one, on a shorter, coarser grid (about 0.3 s, within 1e-3 z of the full calculation), for fitting a filter.
+
+Validation:
+
+- **A 4096² micrograph of LSU yeast ribosomes in situ (300 kV), 512-pixel template, 13 defocus planes, against the search's own maps.** Standard-deviation maps within 0.5–0.7 % (median), mean maps r 0.988; z at known particles within 0.04–0.06. From boxes at known particles (`local_bin_power`, `mean_pieces`, `null_moments`): standard deviation within 0.3–0.4 %, z within 0.02–0.03. A template filter's change of the standard deviation is predicted within 0.1 % (1.0037 against 1.0045).
+- **The threshold for a filter.** On the same data, B-factor filters of ±20 to 90 Å² move the predicted threshold by +0.45 % to −2.1 %; Panther-EM's analytic null of searches with those templates moved it by +0.41 % to −2.4 %. A template filtered in 3D (the map, not the projections) gave a threshold 0.011 z from the per-bin prediction.
+- **A 48-pixel test template:** the threshold for exp(∓20 *k*²/4) matched the analytic null of the filtered search within 0.004 z, and the change of the mean standard deviation within about 0.2 % (for exp(−60 *k*²/4), 0.011 z and 0.7 %).
+
+The approximations (the energy weighting of *L_b*, one normalisation for all projections of a plane, and a filter that must be smooth on the template's Fourier grid) improve with the template's size.
+
 ## False discovery rate
 
 A false discovery rate cut adapts to each micrograph: it keeps the most picks for which the expected share of false ones stays below q.
