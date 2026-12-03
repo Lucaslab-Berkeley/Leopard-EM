@@ -268,6 +268,8 @@ def test_null_moments_at_positions_match_the_maps(search):
     np.testing.assert_allclose(scaled.std.numpy(), null.std.numpy(), rtol=1e-10)
 
 
+# gradcheck probes the devices; on macOS runners PyTorch warns about the virtual GPU
+@pytest.mark.filterwarnings("ignore:Skipping device:UserWarning")
 def test_null_moments_are_differentiable_in_the_filter(search):
     _, bins, moments, _, _ = search
     gen = torch.Generator().manual_seed(2)
