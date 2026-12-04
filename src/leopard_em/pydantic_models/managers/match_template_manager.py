@@ -5,10 +5,12 @@ import os
 from typing import Any, ClassVar, Literal
 
 import mrcfile
+import numpy as np
 import pandas as pd
 import torch
 from pydantic import ConfigDict, PrivateAttr, field_validator
 
+from leopard_em.analysis.utils import search_mask_to_result_frame
 from leopard_em.backend.core_match_template import core_match_template
 from leopard_em.backend.core_match_template_distributed import (
     core_match_template_distributed,
@@ -68,6 +70,12 @@ class MatchTemplateManager(BaseModel2DTM):
         all tensors into a single HDF5 file.
     computational_config : ComputationalConfigMatch
         Parameters for controlling computational resources.
+    search_mask_path : str | None
+        Optional (H, W) mask of the micrograph's shape (.mrc or .npy), nonzero where a
+        particle centre may lie. Peaks are only picked there and the false-positive
+        cutoff counts only those positions. For DeCo-LACE, use the beam mask shrunk
+        past the beam edge (e.g. RIPPLE's ``loss_mask_output_path``) so peaks on the
+        static edge and outside the beam are not picked. Default None.
 
     Methods
     -------
@@ -109,6 +117,7 @@ class MatchTemplateManager(BaseModel2DTM):
     fast_fft_padding: FastFFTPaddingConfig = FastFFTPaddingConfig()
     match_template_result: MatchTemplateResultMRC | MatchTemplateResultHDF5
     computational_config: ComputationalConfigMatch
+    search_mask_path: str | None = None
 
     # Non-serialized large array-like attributes
     micrograph: ExcludedTensor
@@ -138,6 +147,13 @@ class MatchTemplateManager(BaseModel2DTM):
             raise ValueError(f"File '{v}' for template volume does not exist.")
 
         return str(v)
+
+    @field_validator("search_mask_path")  # type: ignore
+    def validate_search_mask_path(cls, v) -> str | None:
+        """Ensure the search mask file exists, if one is given."""
+        if v is not None and not os.path.exists(v):
+            raise ValueError(f"File '{v}' for the search mask does not exist.")
+        return None if v is None else str(v)
 
     def __init__(self, preload_mrc_files: bool = False, **data: Any):
         super().__init__(**data)
@@ -539,6 +555,38 @@ class MatchTemplateManager(BaseModel2DTM):
         if do_result_export:
             self.match_template_result.export_results()
 
+    def search_mask_in_result_frame(self) -> torch.Tensor:
+        """``search_mask_path`` mapped onto the result maps (template top-left corner).
+
+        Returns
+        -------
+        torch.Tensor
+            Bool mask of the result maps' shape.
+
+        Raises
+        ------
+        ValueError
+            If no search mask is set, it is not 2-D, or its shape is not the
+            micrograph's.
+        """
+        if self.search_mask_path is None:
+            raise ValueError("No search_mask_path set.")
+        path = str(self.search_mask_path)
+        if path.lower().endswith(".npy"):
+            mask = torch.from_numpy(np.load(path, allow_pickle=False))
+        else:
+            mask = load_mrc_image(path)
+        with mrcfile.open(self.micrograph_path, header_only=True) as mrc:
+            shape = (int(mrc.header.ny), int(mrc.header.nx))
+        if tuple(mask.shape) != shape:
+            raise ValueError(
+                f"search mask '{path}' has shape {tuple(mask.shape)}, the micrograph "
+                f"{shape}"
+            )
+        nx = mrcfile.open(self.template_volume_path, header_only=True).header.nx
+        result_shape = tuple(self.match_template_result.mip.shape[-2:])
+        return search_mask_to_result_frame(mask, result_shape, int(nx))
+
     def results_to_dataframe(
         self,
         half_template_width_pos_shift: bool = True,
@@ -573,6 +621,13 @@ class MatchTemplateManager(BaseModel2DTM):
         pd.DataFrame
             DataFrame containing the match template results.
         """
+        # A search mask restricts the peaks (and the cutoff's positions)
+        if self.search_mask_path is not None:
+            locate_peaks_kwargs = dict(locate_peaks_kwargs or {})
+            locate_peaks_kwargs.setdefault(
+                "search_mask", self.search_mask_in_result_frame()
+            )
+
         # Short circuit if no kwargs and peaks have already been located
         if locate_peaks_kwargs is None:
             if self.match_template_result.match_template_peaks is None:

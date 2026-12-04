@@ -35,6 +35,19 @@ micrograph_path:      /some/path/to/micrograph.mrc
     The reference template should be simulated under the same conditions as the experimental micrograph (pixel size, cumulative electron exposure, etc.).
     A 3D volume can be simulated from a PDB structure using the [TeamTomo ttsim3d](https://github.com/teamtomo/ttsim3d) Python package.
 
+### Restricting peaks to part of the micrograph (optional)
+
+`search_mask_path` points to a mask of the micrograph's shape (`.mrc` or `.npy`) that is nonzero where a particle centre may lie.
+Peaks are then only picked inside it, and the false-positive cutoff counts only those positions.
+
+```yaml
+search_mask_path: /some/path/to/search_mask.mrc   # optional
+```
+
+This is useful for DeCo-LACE micrographs: use the beam mask, shrunk past the dark, static beam edge (for example the mask RIPPLE writes with `loss_mask_output_path`), so that peaks on the edge and outside the beam are not picked.
+Masks for membranes or other excluded regions work the same way.
+The search itself (whitening, correlation) still uses the whole micrograph.
+
 ### Output result files
 
 The next block is the `match_template_result` configuration which defines where to save match template results to disk

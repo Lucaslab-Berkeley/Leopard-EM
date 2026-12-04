@@ -48,3 +48,39 @@ def filter_peaks_by_distance(
         taken_mask |= distances < distance_threshold
 
     return picked_peaks
+
+
+def search_mask_to_result_frame(
+    search_mask: torch.Tensor,
+    result_shape: tuple[int, int],
+    template_size: int,
+) -> torch.Tensor:
+    """Map a micrograph-frame search mask onto the match template result maps.
+
+    Result map position (y, x) is the template's top-left corner; the particle centre
+    is at (y + template_size // 2, x + template_size // 2) in the micrograph. A
+    position is allowed if the mask is nonzero at that centre. Centres outside the
+    micrograph are not allowed.
+
+    Parameters
+    ----------
+    search_mask : torch.Tensor
+        (H, W) mask in micrograph pixels; nonzero where a particle centre may lie.
+    result_shape : tuple[int, int]
+        (h, w) of the result maps (e.g. the MIP).
+    template_size : int
+        Edge length of the (cubic) template, in pixels.
+
+    Returns
+    -------
+    torch.Tensor
+        (h, w) bool mask in the result maps' frame.
+    """
+    if search_mask.dim() != 2:
+        raise ValueError(f"search_mask must be 2-D, got {tuple(search_mask.shape)}")
+    off = template_size // 2
+    h, w = result_shape
+    out = torch.zeros((h, w), dtype=torch.bool, device=search_mask.device)
+    src = search_mask[off : off + h, off : off + w] != 0
+    out[: src.shape[0], : src.shape[1]] = src
+    return out
