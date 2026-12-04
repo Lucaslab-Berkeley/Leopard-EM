@@ -5,6 +5,7 @@
 # Call `MatchTemplateManager.from_yaml(path)` to load this configuration.
 template_volume_path: /some/path/to/template.mrc
 micrograph_path:      /some/path/to/micrograph.mrc
+# search_mask_path:   /some/path/to/search_mask.mrc   # optional: pick peaks only where nonzero (micrograph's shape)
 match_template_result:
   allow_file_overwrite: true
   mip_path:                   /some/path/to/output_mip.mrc

@@ -97,6 +97,7 @@ def extract_peaks_and_statistics_zscore(
     false_positives: float = 1.0,
     z_score_cutoff: float | None = None,
     mask_radius: float = 10.0,
+    search_mask: torch.Tensor | None = None,
 ) -> MatchTemplatePeaks:
     """Returns peak locations, heights, and pose stats from match template results.
 
@@ -130,20 +131,43 @@ def extract_peaks_and_statistics_zscore(
     mask_radius : float, optional
         Radius of the mask to apply around the peak, in units of pixels.
         Default is 10.0.
+    search_mask : torch.Tensor, optional
+        Boolean mask of the result maps' shape: peaks are only taken where it is True
+        (e.g. inside a DeCo-LACE beam, away from its edge), and the noise-model cutoff
+        counts only those positions. See
+        :func:`leopard_em.analysis.utils.search_mask_to_result_frame` to build it from
+        a micrograph-frame mask. Default is None (every position).
 
     Returns
     -------
     MatchTemplatePeaks
         Named tuple containing the peak locations, heights, and pose statistics.
     """
+    num_positions = mip.numel()
+    if search_mask is not None:
+        if tuple(search_mask.shape) != tuple(scaled_mip.shape):
+            raise ValueError(
+                f"search_mask shape {tuple(search_mask.shape)} does not match the "
+                f"result maps' shape {tuple(scaled_mip.shape)}"
+            )
+        search_mask = search_mask.to(device=scaled_mip.device, dtype=torch.bool)
+        num_positions = int(search_mask.sum())
+        if num_positions == 0:
+            raise ValueError("search_mask allows no position")
+
     if z_score_cutoff is None:
         z_score_cutoff = gaussian_noise_zscore_cutoff(
-            num_ccg=mip.numel() * total_correlation_positions,
+            num_ccg=num_positions * total_correlation_positions,
             false_positives=false_positives,
         )
 
-    # Find the peak locations only in the scaled MIP
-    pos_y, pos_x = find_peaks_from_zscore(scaled_mip, z_score_cutoff, mask_radius)
+    # Find the peak locations only in the scaled MIP (and only where allowed)
+    searched = (
+        scaled_mip
+        if search_mask is None
+        else scaled_mip.masked_fill(~search_mask, float("-inf"))
+    )
+    pos_y, pos_x = find_peaks_from_zscore(searched, z_score_cutoff, mask_radius)
 
     # Raise warning if no peaks are found
     if len(pos_y) == 0:
