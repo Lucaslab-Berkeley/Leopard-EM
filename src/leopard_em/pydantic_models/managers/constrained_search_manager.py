@@ -12,6 +12,7 @@ from pydantic import ConfigDict, Field
 
 from leopard_em.analysis.zscore_metric import gaussian_noise_zscore_cutoff
 from leopard_em.backend.core_refine_template import core_refine_template
+from leopard_em.backend.utils import EULER_ANGLE_FMT
 from leopard_em.pydantic_models.config import (
     ComputationalConfigRefine,
     ConstrainedOrientationConfig,
@@ -59,6 +60,39 @@ def _sibling_output_paths(output_dataframe_path: str) -> tuple[str, str]:
     return f"{output_base}_parameters.csv", f"{output_base}_above_threshold.csv"
 
 
+def center_vector_lab_offsets(
+    euler_angles: torch.Tensor,
+    center_vector: torch.Tensor | list[float],
+) -> torch.Tensor:
+    """Lab-frame displacement of a template-frame vector for each particle orientation.
+
+    Leopard-EM's rotation matrix ``R`` (ZYZ Euler angles in degrees, as the backends
+    build it) maps lab coordinates into the template frame. A template-frame vector
+    ``c`` therefore lands in the lab at ``R^T c``: its projection is shifted by
+    ``((R^T c)_x, (R^T c)_y) / pixel_size`` pixels and it sits ``(R^T c)_z`` above
+    the reference along the beam.
+
+    Parameters
+    ----------
+    euler_angles : torch.Tensor
+        Shape ``(N, 3)`` ZYZ Euler angles ``(phi, theta, psi)`` in degrees.
+    center_vector : torch.Tensor | list[float]
+        Template-frame ``(x, y, z)`` vector in Angstroms.
+
+    Returns
+    -------
+    torch.Tensor
+        Shape ``(N, 3)`` float64 lab-frame ``(x, y, z)`` displacements in Angstroms.
+    """
+    angles = torch.as_tensor(euler_angles, dtype=torch.float64)
+    vector = torch.as_tensor(center_vector, dtype=torch.float64, device=angles.device)
+    rotation_matrices = roma.euler_to_rotmat(
+        EULER_ANGLE_FMT, angles, degrees=True, device=angles.device
+    ).to(torch.float64)
+    # (R^T v)_i = sum_j R_ji v_j
+    return torch.einsum("nji,j->ni", rotation_matrices, vector)
+
+
 class ConstrainedSearchManager(BaseModel2DTM):
     """Model holding parameters necessary for running the constrained search program.
 
@@ -72,7 +106,17 @@ class ConstrainedSearchManager(BaseModel2DTM):
     template_volume_path : str
         Path to the template volume MRC file.
     center_vector : list[float]
-        The centre vector of the template volume.
+        Vector, in Angstroms, from the reference particle's centre to the constrained
+        particle's centre in the template (model) frame, i.e. at Euler angles
+        (0, 0, 0). With ``R`` the reference particle's rotation matrix, the
+        constrained particle sits ``(R^T v)_z`` higher along the beam, so its
+        defocus is searched around the reference defocus minus ``(R^T v)_z``.
+        The vector does not move the search window: the constrained template is
+        searched within ``extracted_box_size - original_template_size + 1`` pixels
+        of the reference particle's (refined) position, so the two templates must
+        share a box centre (e.g. simulated from models in one aligned frame without
+        re-centring) or the window must cover the projected offset
+        ``((R^T v)_x, (R^T v)_y) / pixel_size``.
     particle_stack_reference : ParticleStackCSV | ParticleStackHDF5
         Particle stack object containing particle data reference particles. Use
         ``ParticleStackCSV`` for a CSV-backed particle table or
@@ -187,19 +231,14 @@ class ConstrainedSearchManager(BaseModel2DTM):
             images_are_particles=stored_images is not None,
         )
 
-        # get z diff for each particle
-        if not isinstance(self.center_vector, torch.Tensor):
-            self.center_vector = torch.tensor(self.center_vector, dtype=torch.float32)
-        rotation_matrices = roma.rotvec_to_rotmat(
-            roma.euler_to_rotvec(convention="ZYZ", angles=euler_angles)
-        ).to(torch.float32)
-        rotated_vectors = rotation_matrices @ self.center_vector
-
-        # Get z for each particle -> tensor shape [batch_size]
-        new_z_diffs = rotated_vectors[:, 2]
+        # Height of the constrained particle's centre above the reference particle's
+        # centre along the beam, per particle -> tensor shape [num_particles]
+        defocus_u, defocus_v = part_stk.get_absolute_defocus()
+        new_z_diffs = center_vector_lab_offsets(euler_angles, self.center_vector)[
+            :, 2
+        ].to(dtype=defocus_u.dtype, device=defocus_u.device)
 
         # The best defocus values for each particle (+ astigmatism)
-        defocus_u, defocus_v = part_stk.get_absolute_defocus()
         defocus_u = defocus_u - new_z_diffs
         defocus_v = defocus_v - new_z_diffs
         # Store defocus values as instance attributes for later access

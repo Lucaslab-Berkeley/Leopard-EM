@@ -24,14 +24,20 @@ template_volume_path: /some/path/to/template.mrc
 
 ### Center vector between the structures
 
-The center vector is the vector that points from the reference particle to the constrained particle when all Euler angles are 0 (default orientation).
-We include the script [get_center_vector.py](https://raw.githubusercontent.com/Lucaslab-Berkeley/Leopard-EM/refs/heads/main/programs/constrained_search/utils/get_center_vector.py) to calculate this based on two aligned (relative to each other) PDB files.
+The center vector is the vector, in Angstroms, that points from the reference particle's centre to the constrained particle's centre when all Euler angles are 0 (default orientation), i.e. in the template frame.
+We include the script [get_center_vector.py](https://raw.githubusercontent.com/Lucaslab-Berkeley/Leopard-EM/refs/heads/main/programs/constrained_search/utils/get_center_vector.py) to calculate this from the mean atom positions of two aligned (relative to each other) PDB files.
 
 The following example is specific to the constrained 40S ribosome search.
 
 ```yaml
 center_vector: [53.65, 82.58, 47.17]
 ```
+
+For a reference particle with rotation matrix \( R \) (from its ZYZ Euler angles), the constrained particle sits \( (R^T v)_z \) higher along the beam, so its defocus search is centred on the reference particle's (refined) defocus minus \( (R^T v)_z \).
+
+The center vector does not move the (x, y) search window.
+The constrained template is searched within \( \texttt{extracted_size} - \texttt{original_size} + 1 \) pixels around the reference particle's (refined) position.
+Either simulate both templates from models in one aligned frame without re-centring them, so that the two templates share a box centre, or make the window large enough to cover the projected offset \( ((R^T v)_x, (R^T v)_y) \) / pixel size.
 
 ### Particle stacks for the reference and constrained particle
 
