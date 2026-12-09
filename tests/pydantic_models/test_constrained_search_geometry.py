@@ -145,7 +145,7 @@ def test_projection_of_offset_point_lands_at_transpose_rotation():
 ### Synthetic constrained search, on CPU  ###
 #############################################
 
-PIXEL_SIZE = 1.0
+PIXEL_SIZE = 1.25
 TEMPLATE_SIZE = 32
 BOX_SIZE = 38  # 7 x 7 search window
 MICROGRAPH_SIZE = 96
@@ -154,9 +154,35 @@ REFERENCE_REFINED_DEFOCUS = 50.0
 REFERENCE_EULER = (230.0, 80.0, 150.0)
 REFERENCE_POS = (40, 40)  # (y, x) from match template
 REFERENCE_REFINED_POS = (42, 39)  # (y, x) after a previous refinement
-# Constrained particle in the lab, relative to the reference: (x, y) in px, z in A
-LAB_OFFSET_XYZ = np.array([-2.0, 1.0, 300.0])
+HEIGHT = 300.0  # constrained particle above the reference along the beam, A
 DEFOCUS_GRID = (-300.0, 300.0, 100.0)
+
+# The constrained particle's centre relative to the reference's, in the lab: (y, x)
+# px of the box centres, plus where the particle sits within the moved window.
+SCENARIOS = {
+    # Templates sharing a box centre: the window stays on the reference particle,
+    # which the constrained particle lies within.
+    "shared_box_centre": {
+        "lateral_px": (1.0, -2.0),
+        "shift_search_window": False,
+        "window_shift": (0, 0),
+        "particle_px": (1, -2),
+    },
+    # Templates centred on their own models: the box centres are 9, -14 px apart
+    # (rounded); the particle sits a further (1, -2) px away (e.g. flexibility).
+    "centred_templates": {
+        "lateral_px": (8.8, -14.3),
+        "shift_search_window": True,
+        "window_shift": (9, -14),
+        "particle_px": (10, -16),
+    },
+}
+
+
+def _lab_offset_xyz(scenario: dict) -> np.ndarray:
+    """Lab-frame (x, y, z) of the constrained particle's centre, in Angstroms."""
+    dy, dx = scenario["lateral_px"]
+    return np.array([dx * PIXEL_SIZE, dy * PIXEL_SIZE, HEIGHT])
 
 
 def _write_mrc(path, data):
@@ -243,15 +269,15 @@ def _simulated_projection(volume, stack, defocus) -> torch.Tensor:
     return torch.fft.ifftshift(projection, dim=(-2, -1))[0]
 
 
-@pytest.fixture
-def synthetic_constrained_search(tmp_path):
+def _build_synthetic_search(tmp_path, scenario_name):
     """One reference particle and a constrained particle at a known lab offset.
 
-    The constrained template is the volume above; its particle sits
-    ``LAB_OFFSET_XYZ`` from the reference particle in the lab, i.e. the center vector
-    is ``R LAB_OFFSET_XYZ`` in the template frame. It is placed (x, y) pixels from the
-    reference's refined position, where the search window is centred.
+    The constrained template is the volume above; its particle's centre sits
+    ``_lab_offset_xyz(scenario)`` from the reference particle's centre in the lab, so
+    the center vector is ``R`` times that in the template frame. The particle is drawn
+    ``scenario["particle_px"]`` from the reference's refined position.
     """
+    scenario = SCENARIOS[scenario_name]
     volume = _template_volume()
     template_path = tmp_path / "template.mrc"
     _write_mrc(template_path, volume.numpy())
@@ -306,11 +332,11 @@ def synthetic_constrained_search(tmp_path):
     }
     reference = ParticleStackCSV(df_path=str(reference_csv), **stack_kwargs)
 
-    # The constrained particle: (x, y) px from the reference's refined position,
-    # (R^T v)_z = LAB_OFFSET_XYZ[2] higher, so its defocus is that much lower
-    true_defocus = DEFOCUS + REFERENCE_REFINED_DEFOCUS - LAB_OFFSET_XYZ[2]
-    true_y = REFERENCE_REFINED_POS[0] + int(LAB_OFFSET_XYZ[1])
-    true_x = REFERENCE_REFINED_POS[1] + int(LAB_OFFSET_XYZ[0])
+    # The constrained particle: HEIGHT higher than the reference, so its defocus is
+    # that much lower
+    true_defocus = DEFOCUS + REFERENCE_REFINED_DEFOCUS - HEIGHT
+    true_y = REFERENCE_REFINED_POS[0] + scenario["particle_px"][0]
+    true_x = REFERENCE_REFINED_POS[1] + scenario["particle_px"][1]
     micrograph = np.random.default_rng(0).normal(
         scale=1e-3, size=(MICROGRAPH_SIZE, MICROGRAPH_SIZE)
     )
@@ -321,7 +347,8 @@ def synthetic_constrained_search(tmp_path):
 
     manager = ConstrainedSearchManager(
         template_volume_path=str(template_path),
-        center_vector=(_zyz(*REFERENCE_EULER) @ LAB_OFFSET_XYZ).tolist(),
+        center_vector=(_zyz(*REFERENCE_EULER) @ _lab_offset_xyz(scenario)).tolist(),
+        shift_search_window=scenario["shift_search_window"],
         particle_stack_reference=reference,
         particle_stack_constrained=ParticleStackCSV(
             df_path=str(constrained_csv), **stack_kwargs
@@ -337,16 +364,23 @@ def synthetic_constrained_search(tmp_path):
         computational_config=ComputationalConfigRefine(gpu_ids="cpu"),
         apply_global_filtering=False,
     )
-    return manager, true_defocus, (true_y, true_x)
+    return manager, scenario, true_defocus, (true_y, true_x)
 
 
-def test_synthetic_search_test_discriminates_old_formula():
+@pytest.fixture(params=list(SCENARIOS))
+def synthetic_constrained_search(request, tmp_path):
+    """See ``_build_synthetic_search``; one per scenario."""
+    return _build_synthetic_search(tmp_path, request.param)
+
+
+@pytest.mark.parametrize("scenario", list(SCENARIOS))
+def test_synthetic_search_test_discriminates_old_formula(scenario):
     """Each wrong formula puts the true defocus off the searched grid.
 
     So the synthetic search below fails if either fix is undone: R v instead of
     R^T v, or the degrees read as radians (the previous code had both).
     """
-    vector = _zyz(*REFERENCE_EULER) @ LAB_OFFSET_XYZ
+    vector = _zyz(*REFERENCE_EULER) @ _lab_offset_xyz(SCENARIOS[scenario])
     degrees_as_radians = _zyz(*np.degrees(REFERENCE_EULER))
     for wrong_matrix in (
         degrees_as_radians,  # previous code
@@ -354,19 +388,30 @@ def test_synthetic_search_test_discriminates_old_formula():
         degrees_as_radians.T,
     ):
         wrong_z = (wrong_matrix @ vector)[2]
-        assert abs(wrong_z - LAB_OFFSET_XYZ[2]) > DEFOCUS_GRID[1] + DEFOCUS_GRID[2]
+        assert abs(wrong_z - HEIGHT) > DEFOCUS_GRID[1] + DEFOCUS_GRID[2]
 
 
 def test_synthetic_constrained_search_finds_defocus_and_position(
     synthetic_constrained_search,
 ):
     """The search finds the constrained particle at its true defocus and position."""
-    manager, true_defocus, (true_y, true_x) = synthetic_constrained_search
+    manager, scenario, true_defocus, (true_y, true_x) = synthetic_constrained_search
+    reference_before = manager.particle_stack_reference.get_dataframe_copy()
 
     backend_kwargs = manager.make_backend_core_function_kwargs()
-    expected_searched = DEFOCUS + REFERENCE_REFINED_DEFOCUS - LAB_OFFSET_XYZ[2]
+    expected_searched = DEFOCUS + REFERENCE_REFINED_DEFOCUS - HEIGHT
     np.testing.assert_allclose(backend_kwargs["defocus_u"], [expected_searched])
     np.testing.assert_allclose(backend_kwargs["defocus_v"], [expected_searched])
+    # The window moves only when asked, by the rounded projected center vector
+    np.testing.assert_array_equal(
+        manager.window_shifts.numpy(), [scenario["window_shift"]]
+    )
+    # ... without changing the reference stack's positions
+    reference_after = manager.particle_stack_reference.get_dataframe_copy()
+    for column in ("pos_y", "pos_x", "refined_pos_y", "refined_pos_x"):
+        pd.testing.assert_series_equal(
+            reference_after[column], reference_before[column]
+        )
 
     result = manager.get_refine_result(backend_kwargs)
     np.testing.assert_allclose(result["refined_defocus_offset"], [0.0])
@@ -375,7 +420,8 @@ def test_synthetic_constrained_search_finds_defocus_and_position(
     np.testing.assert_allclose(
         df["refined_relative_defocus"] + df["defocus_u"], [true_defocus]
     )
-    # Output position = crop position (the reference's refined position) + offset
+    # Output position = crop position (the reference's refined position, moved by
+    # the window shift) + offset
     np.testing.assert_array_equal(df["refined_pos_y"], [true_y])
     np.testing.assert_array_equal(df["refined_pos_x"], [true_x])
     shift_y, shift_x = true_y - REFERENCE_POS[0], true_x - REFERENCE_POS[1]
@@ -384,4 +430,21 @@ def test_synthetic_constrained_search_finds_defocus_and_position(
     np.testing.assert_allclose(
         df["refined_pos_x_img_angstrom"],
         df["pos_x_img_angstrom"] + shift_x * PIXEL_SIZE,
+    )
+
+
+def test_unshifted_window_misses_a_far_constrained_particle(tmp_path):
+    """Without shift_search_window, a particle outside the window is not found.
+
+    Same setup as the centred-templates case, but the window stays on the reference.
+    """
+    manager, _, _, (true_y, true_x) = _build_synthetic_search(
+        tmp_path, "centred_templates"
+    )
+    manager.shift_search_window = False
+    result = manager.get_refine_result(manager.make_backend_core_function_kwargs())
+    df = manager.refine_result_to_dataframe(result)
+    assert (int(df["refined_pos_y"].iloc[0]), int(df["refined_pos_x"].iloc[0])) != (
+        true_y,
+        true_x,
     )

@@ -31,6 +31,7 @@ from leopard_em.pydantic_models.data_structures.particle_stack import (
 )
 from leopard_em.pydantic_models.data_structures.particle_stack._table import (
     apply_position_offsets,
+    pixel_positions,
 )
 from leopard_em.pydantic_models.data_structures.particle_stack.export import (
     check_output_not_input,
@@ -93,6 +94,38 @@ def center_vector_lab_offsets(
     return torch.einsum("nji,j->ni", rotation_matrices, vector)
 
 
+def _shift_crop_positions(
+    particle_stack: ParticleStackCSV | ParticleStackHDF5, shifts_yx: torch.Tensor
+) -> ParticleStackCSV | ParticleStackHDF5:
+    """Copy of a particle stack whose crop positions are moved by whole pixels.
+
+    The copy's ``refined_pos_y`` / ``refined_pos_x`` are the original crop positions
+    (see ``position_columns``) plus ``shifts_yx``; the original stack is unchanged.
+    Any stored image stack or local statistics are dropped from the copy, since they
+    were extracted at the original positions.
+
+    Parameters
+    ----------
+    particle_stack : ParticleStackCSV | ParticleStackHDF5
+        The particle stack to copy.
+    shifts_yx : torch.Tensor
+        Shape ``(N, 2)`` integer ``(y, x)`` shifts in pixels.
+
+    Returns
+    -------
+    ParticleStackCSV | ParticleStackHDF5
+        The shifted copy, of the same back-end.
+    """
+    df = particle_stack.get_dataframe_copy()
+    pos_y, pos_x = pixel_positions(df)
+    shifts = shifts_yx.cpu().numpy().astype(np.int64)
+    df["refined_pos_y"] = pos_y + shifts[:, 0]
+    df["refined_pos_x"] = pos_x + shifts[:, 1]
+    shifted: ParticleStackCSV | ParticleStackHDF5 = particle_stack.model_copy()
+    shifted._set_dataframe(df)  # pylint: disable=protected-access
+    return shifted
+
+
 class ConstrainedSearchManager(BaseModel2DTM):
     """Model holding parameters necessary for running the constrained search program.
 
@@ -115,8 +148,18 @@ class ConstrainedSearchManager(BaseModel2DTM):
         searched within ``extracted_box_size - original_template_size + 1`` pixels
         of the reference particle's (refined) position, so the two templates must
         share a box centre (e.g. simulated from models in one aligned frame without
-        re-centring) or the window must cover the projected offset
-        ``((R^T v)_x, (R^T v)_y) / pixel_size``.
+        re-centring), or ``shift_search_window`` must be set, or the window must
+        cover the projected offset ``((R^T v)_x, (R^T v)_y) / pixel_size``.
+    shift_search_window : bool
+        If True, centre each particle's search window on the constrained particle's
+        projected centre: the reference particle's (refined) position plus
+        ``((R^T v)_y, (R^T v)_x) / pixel_size``, rounded to whole pixels (pixel size
+        from ``refined_pixel_size`` when present). Use it when each template is
+        centred on its own model (e.g. simulated with its atoms centred), so the two
+        box centres differ by ``center_vector``. Output positions are then relative
+        to the moved window. Particle images are re-extracted from the micrographs.
+        Default is False: the window stays on the reference particle's position,
+        for templates that share a box centre.
     particle_stack_reference : ParticleStackCSV | ParticleStackHDF5
         Particle stack object containing particle data reference particles. Use
         ``ParticleStackCSV`` for a CSV-backed particle table or
@@ -164,6 +207,7 @@ class ConstrainedSearchManager(BaseModel2DTM):
 
     template_volume_path: str  # In df per-particle, but ensure only one reference
     center_vector: list[float] = Field(default=[0.0, 0.0, 0.0])
+    shift_search_window: bool = False
 
     particle_stack_reference: AnyParticleStack
     particle_stack_constrained: AnyParticleStack
@@ -176,6 +220,8 @@ class ConstrainedSearchManager(BaseModel2DTM):
     # Excluded tensors
     template_volume: ExcludedTensor
     zdiffs: ExcludedTensor = torch.tensor([0.0])
+    # (y, x) pixels each search window was moved from the reference crop position
+    window_shifts: ExcludedTensor = torch.zeros((1, 2), dtype=torch.int64)
 
     def __init__(self, skip_mrc_preloads: bool = False, **data: Any):
         super().__init__(**data)
@@ -206,6 +252,19 @@ class ConstrainedSearchManager(BaseModel2DTM):
         )
 
         euler_angles = part_stk.get_euler_angles(prefer_refined_angles)
+        # Lab-frame (x, y, z) of the constrained particle's centre relative to the
+        # reference particle's centre, in Angstroms -> shape [num_particles, 3]
+        lab_offsets = center_vector_lab_offsets(euler_angles, self.center_vector)
+
+        # Optionally centre each search window on the constrained particle's
+        # projected centre instead of the reference particle's position
+        self.window_shifts = torch.zeros((part_stk.num_particles, 2), dtype=torch.int64)
+        if self.shift_search_window:
+            pixel_size = part_stk.get_pixel_size().to(torch.float64)
+            self.window_shifts = torch.round(
+                lab_offsets[:, [1, 0]] / pixel_size[:, None]
+            ).to(torch.int64)
+            part_stk = _shift_crop_positions(part_stk, self.window_shifts)
 
         # The relative Euler angle offsets to search over
         euler_angle_offsets, _ = self.orientation_refinement_config.euler_angles_offsets
@@ -234,9 +293,9 @@ class ConstrainedSearchManager(BaseModel2DTM):
         # Height of the constrained particle's centre above the reference particle's
         # centre along the beam, per particle -> tensor shape [num_particles]
         defocus_u, defocus_v = part_stk.get_absolute_defocus()
-        new_z_diffs = center_vector_lab_offsets(euler_angles, self.center_vector)[
-            :, 2
-        ].to(dtype=defocus_u.dtype, device=defocus_u.device)
+        new_z_diffs = lab_offsets[:, 2].to(
+            dtype=defocus_u.dtype, device=defocus_u.device
+        )
 
         # The best defocus values for each particle (+ astigmatism)
         defocus_u = defocus_u - new_z_diffs
@@ -255,11 +314,13 @@ class ConstrainedSearchManager(BaseModel2DTM):
         # Ger corr mean and variance
         # The position of the extracted areas needs to be from the larger particle, but
         # the mean and variance must come from the initial match template on the
-        # smaller constrained particle, so point the reference stack at the constrained
-        # stack's (single) correlation statistic maps.
+        # smaller constrained particle, so point the reference stack (and its shifted
+        # copy) at the constrained stack's (single) correlation statistic maps.
         for column, path in self._constrained_correlation_map_paths().items():
-            part_stk.set_column(column, path)
-        # Get correlation statistics
+            self.particle_stack_reference.set_column(column, path)
+            if part_stk is not self.particle_stack_reference:
+                part_stk.set_column(column, path)
+        # Get correlation statistics, cropped where the particle images were
         extracted_box_size = part_stk.geometry.valid_size
         corr_mean_stack, corr_std_stack = _setup_correlation_stacks_from_micrographs(
             particle_stack=part_stk,
@@ -268,7 +329,7 @@ class ConstrainedSearchManager(BaseModel2DTM):
             particle_indices=None,
             extracted_box_size=extracted_box_size,
             device=template.device,
-            # The constrained stack's maps, cropped at the reference positions, can
+            # The constrained stack's maps, cropped at the search windows, can
             # never come from the reference stack's stored local stats.
             use_stored_local_stats=False,
         )
@@ -420,11 +481,13 @@ class ConstrainedSearchManager(BaseModel2DTM):
         """
         df_refined = self.particle_stack_reference.get_dataframe_copy()
 
-        # x and y positions, offset from where the particles were cropped
+        # x and y positions, offset from where the particles were cropped (the
+        # reference positions, moved by window_shifts when shift_search_window is set)
+        window_shifts = self.window_shifts.cpu().numpy()
         apply_position_offsets(
             df_refined,
-            result["refined_pos_y"],
-            result["refined_pos_x"],
+            result["refined_pos_y"] + window_shifts[:, 0],
+            result["refined_pos_x"] + window_shifts[:, 1],
             cropped_at=self.particle_stack_reference.position_columns,
         )
 

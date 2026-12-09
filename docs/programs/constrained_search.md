@@ -35,9 +35,18 @@ center_vector: [53.65, 82.58, 47.17]
 
 For a reference particle with rotation matrix \( R \) (from its ZYZ Euler angles), the constrained particle sits \( (R^T v)_z \) higher along the beam, so its defocus search is centred on the reference particle's (refined) defocus minus \( (R^T v)_z \).
 
-The center vector does not move the (x, y) search window.
+By default the center vector does not move the (x, y) search window.
 The constrained template is searched within \( \texttt{extracted_size} - \texttt{original_size} + 1 \) pixels around the reference particle's (refined) position.
-Either simulate both templates from models in one aligned frame without re-centring them, so that the two templates share a box centre, or make the window large enough to cover the projected offset \( ((R^T v)_x, (R^T v)_y) \) / pixel size.
+This suits templates that share a box centre, i.e. simulated from models in one aligned frame without re-centring them.
+
+If each template is instead centred on its own model, the two box centres differ by the center vector, and the constrained particle's box centre lies \( ((R^T v)_x, (R^T v)_y) \) / pixel size from the reference particle's.
+Set `shift_search_window: true` to centre each search window there (rounded to whole pixels, using the refined pixel size when present):
+
+```yaml
+shift_search_window: true
+```
+
+Output positions are then relative to the moved window, and particle images are re-extracted from the micrographs.
 
 ### Particle stacks for the reference and constrained particle
 
