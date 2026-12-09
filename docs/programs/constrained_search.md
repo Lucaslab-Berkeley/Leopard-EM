@@ -24,14 +24,29 @@ template_volume_path: /some/path/to/template.mrc
 
 ### Center vector between the structures
 
-The center vector is the vector that points from the reference particle to the constrained particle when all Euler angles are 0 (default orientation).
-We include the script [get_center_vector.py](https://raw.githubusercontent.com/Lucaslab-Berkeley/Leopard-EM/refs/heads/main/programs/constrained_search/utils/get_center_vector.py) to calculate this based on two aligned (relative to each other) PDB files.
+The center vector is the vector, in Angstroms, that points from the reference particle's centre to the constrained particle's centre when all Euler angles are 0 (default orientation), i.e. in the template frame.
+We include the script [get_center_vector.py](https://raw.githubusercontent.com/Lucaslab-Berkeley/Leopard-EM/refs/heads/main/programs/constrained_search/utils/get_center_vector.py) to calculate this from the mean atom positions of two aligned (relative to each other) PDB files.
 
 The following example is specific to the constrained 40S ribosome search.
 
 ```yaml
 center_vector: [53.65, 82.58, 47.17]
 ```
+
+For a reference particle with rotation matrix \( R \) (from its ZYZ Euler angles), the constrained particle sits \( (R^T v)_z \) higher along the beam, so its defocus search is centred on the reference particle's (refined) defocus minus \( (R^T v)_z \).
+
+By default the center vector does not move the (x, y) search window.
+The constrained template is searched within \( \texttt{extracted_size} - \texttt{original_size} + 1 \) pixels around the reference particle's (refined) position.
+This suits templates that share a box centre, i.e. simulated from models in one aligned frame without re-centring them.
+
+If each template is instead centred on its own model, the two box centres differ by the center vector, and the constrained particle's box centre lies \( ((R^T v)_x, (R^T v)_y) \) / pixel size from the reference particle's.
+Set `shift_search_window: true` to centre each search window there (rounded to whole pixels, using the refined pixel size when present):
+
+```yaml
+shift_search_window: true
+```
+
+Output positions are then relative to the moved window, and particle images are re-extracted from the micrographs.
 
 ### Particle stacks for the reference and constrained particle
 

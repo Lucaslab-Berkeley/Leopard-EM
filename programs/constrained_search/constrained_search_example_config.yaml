@@ -12,7 +12,8 @@ particle_stack_constrained: # This is from the constrained particles
   df_path: /some/path/to/particles.csv  # Needs to be readable by pandas
   extracted_box_size: [528, 528]
   original_template_size: [512, 512]
-center_vector: [53.658134, 82.582367, 47.170788] # Vector from reference particle to constrained particle in Angstroms
+center_vector: [53.658134, 82.582367, 47.170788] # Reference to constrained particle centre in Angstroms, template frame; shifts the defocus search
+shift_search_window: false # true: also move the (x, y) window by the projected center_vector (templates centred on their own models)
 orientation_refinement_config:
   enabled: true
   rotation_axis_euler_angles: [0.0, 0.0, 0.0] # This is the rotation axis

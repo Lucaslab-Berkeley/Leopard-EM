@@ -201,17 +201,10 @@ def process_rotations(vector: torch.Tensor, rotations_tensor: torch.Tensor) -> l
     defocus_results = []
 
     for i, euler in enumerate(rotations_tensor):
-        # Convert degrees to radians using np.deg2rad
-        phi_rad, theta_rad, psi_rad = (np.deg2rad(angle.item()) for angle in euler)
-
-        # Create rotation matrix using RoMA (ZYZ intrinsic convention)
-        euler_angles = torch.tensor([phi_rad, theta_rad, psi_rad])
-        rotation_matrix = roma.rotvec_to_rotmat(
-            roma.euler_to_rotvec(convention="ZYZ", angles=euler_angles)
-        )
-
-        # Rotate the vector
-        rotated_vector = rotate_vector(vector, rotation_matrix)
+        # Leopard-EM's rotation matrix (ZYZ, degrees) maps lab coordinates into the
+        # template frame, so a template-frame vector v lands in the lab at R^T v
+        rotation_matrix = roma.euler_to_rotmat("ZYZ", euler, degrees=True)
+        rotated_vector = rotate_vector(vector, rotation_matrix.T)
 
         # Extract new z-component (defocus)
         new_z_diff = rotated_vector[2].item()
