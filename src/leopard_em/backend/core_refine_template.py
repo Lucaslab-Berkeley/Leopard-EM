@@ -143,7 +143,13 @@ RefineBackend = Literal["gemm", "fft"]
 DEFAULT_SHIFT_SEARCH_RADIUS = 2
 
 # Result keys returned by the per-device workers for internal use only
-_INTERNAL_RESULT_KEYS = ("particle_indices", "defocus_idx", "pixel_size_idx")
+_INTERNAL_RESULT_KEYS = (
+    "particle_indices",
+    "defocus_idx",
+    "pixel_size_idx",
+    "local_corr_mean",  # only with null_euler_angles
+    "local_corr_std",
+)
 
 
 # NOTE: Disabling pylint for too many arguments because we are taking a data-oriented
@@ -174,6 +180,7 @@ def core_refine_template(
     shift_search_radius: int | None = DEFAULT_SHIFT_SEARCH_RADIUS,
     fft_centering: bool = True,
     particle_batch_size: int | None = None,
+    null_euler_angles: torch.Tensor | None = None,  # (r, 3)
 ) -> dict[str, torch.Tensor]:
     """Refine the orientation, defocus, pixel size, and position of particles.
 
@@ -264,6 +271,17 @@ def core_refine_template(
         the ``"gemm"`` backend it is also the number of particles per FFT-centering
         correlation. None (default) moves all of a device's particles at once and
         batches the FFT centering by ``batch_size``.
+    null_euler_angles : torch.Tensor | None, optional
+        Orientations (ZYZ Euler angles in degrees, shape (r, 3)) used to recompute
+        each particle's correlation mean and standard deviation from its own filtered
+        image, pooled over the correlation window (see
+        :func:`local_correlation_statistics`), in place of ``corr_mean`` and
+        ``corr_std``. Needed when the particle images are filtered per particle
+        (local whitening): the search's statistics were measured under the
+        micrograph's filters, so they no longer match the correlation's scale. Both
+        backends (and the GEMM backend's FFT centering) use these statistics; the
+        differentiable re-score treats them as constants. If None (default),
+        ``corr_mean`` and ``corr_std`` are used.
 
     Returns
     -------
@@ -279,8 +297,9 @@ def core_refine_template(
     Raises
     ------
     ValueError
-        If ``backend`` is unknown, ``shift_search_radius`` is negative, or
-        ``particle_batch_size`` is less than 1.
+        If ``backend`` is unknown, ``shift_search_radius`` is negative,
+        ``particle_batch_size`` is less than 1, or ``null_euler_angles`` holds fewer
+        than two orientations.
     """
     if backend not in ("gemm", "fft"):
         raise ValueError(f"Unknown refine backend '{backend}'. Use 'gemm' or 'fft'.")
@@ -292,6 +311,8 @@ def core_refine_template(
         raise ValueError(
             f"particle_batch_size must be >= 1 or None, got {particle_batch_size}."
         )
+    if null_euler_angles is not None and null_euler_angles.shape[0] < 2:
+        raise ValueError("null_euler_angles must hold at least two orientations")
 
     # Convert single device to list for consistent handling
     if isinstance(device, torch.device):
@@ -336,6 +357,9 @@ def core_refine_template(
         kwargs["shift_search_radius"] = shift_search_radius
         kwargs["fft_centering"] = fft_centering
         kwargs["particle_batch_size"] = particle_batch_size
+        kwargs["null_euler_angles"] = (
+            null_euler_angles.detach().cpu() if null_euler_angles is not None else None
+        )
 
     # Runs in-process for a single device, one spawned process per device otherwise
     results = run_device_jobs(
@@ -358,6 +382,13 @@ def core_refine_template(
     merged = {key: value[sort_indices] for key, value in merged.items()}
 
     if differentiable:
+        if null_euler_angles is not None:
+            # Score against the per-particle statistics the search used (constants)
+            crop_shape = corr_mean.shape[-2:]
+            for key in ("corr_mean", "corr_std"):
+                inputs[key] = merged[f"local_{key}"][:, None, None].expand(
+                    -1, *crop_shape
+                )
         cross_correlation, z_score = _differentiable_rescore(
             inputs=inputs,
             angle_idx=merged["angle_idx"],
@@ -379,7 +410,7 @@ def core_refine_template(
     merged["refined_pos_x"] = merged["refined_pos_x"] - (img_w - template_w) // 2
 
     for key in _INTERNAL_RESULT_KEYS:
-        merged.pop(key)
+        merged.pop(key, None)
     return merged
 
 
@@ -668,6 +699,7 @@ def _core_refine_template_single_gpu(
     shift_search_radius: int | None = DEFAULT_SHIFT_SEARCH_RADIUS,
     fft_centering: bool = True,
     particle_batch_size: int | None = None,
+    null_euler_angles: torch.Tensor | None = None,
 ) -> None:
     """Run refine template on a subset of particles on a single GPU.
 
@@ -724,12 +756,17 @@ def _core_refine_template_single_gpu(
     particle_batch_size : int | None, optional
         Number of particles moved to the device and refined at once. None (default)
         moves all of this device's particles at once.
+    null_euler_angles : torch.Tensor | None, optional
+        Orientations for per-particle correlation statistics; see
+        :func:`core_refine_template`. Default is None.
     """
     if device.type == "cuda":
         torch.cuda.set_device(device)
 
     # The template is moved once; particles are moved and refined in chunks
     template_dft = template_dft.to(device)
+    if null_euler_angles is not None:
+        null_euler_angles = null_euler_angles.to(device)
     num_particles = particle_stack_dft.shape[0]
     chunk_size = max(1, particle_batch_size or num_particles)
     starts = list(range(0, num_particles, chunk_size)) or [0]
@@ -758,6 +795,12 @@ def _core_refine_template_single_gpu(
             mag_matrix,
         )
         with torch.no_grad():
+            local_stats = None
+            if null_euler_angles is not None:
+                # Both backends (and the FFT centering) z-score with these
+                refine_stack, local_stats = _with_local_correlation_statistics(
+                    refine_stack, ctf_kwargs, null_euler_angles, batch_size
+                )
             if backend == "gemm":
                 records = _refine_stack_gemm(
                     refine_stack,
@@ -778,7 +821,11 @@ def _core_refine_template_single_gpu(
                     device=device,
                     progress=progress,
                 )
-            chunk_results.append(_records_to_result(records, refine_stack))
+            chunk_result = _records_to_result(records, refine_stack)
+            if local_stats is not None:
+                chunk_result["local_corr_mean"] = local_stats[0]
+                chunk_result["local_corr_std"] = local_stats[1]
+            chunk_results.append(chunk_result)
         del refine_stack
     progress.close()
 
@@ -786,6 +833,53 @@ def _core_refine_template_single_gpu(
         key: torch.cat([r[key] for r in chunk_results]).cpu().numpy()
         for key in chunk_results[0]
     }
+
+
+def _with_local_correlation_statistics(
+    refine_stack: _RefineTemplateStackOnDevice,
+    ctf_kwargs: dict,
+    null_euler_angles: torch.Tensor,
+    batch_size: int,
+) -> tuple[_RefineTemplateStackOnDevice, tuple[torch.Tensor, torch.Tensor]]:
+    """Replace a chunk's correlation statistics by each particle's own.
+
+    Each particle's mean and standard deviation come from
+    :func:`local_correlation_statistics` (FFT engine, whole valid window) at its own
+    defocus and filters. GEMM scores equal the FFT engine's to float32 round-off, so
+    both backends z-score on the same scale.
+
+    Returns
+    -------
+    tuple[_RefineTemplateStackOnDevice, tuple[torch.Tensor, torch.Tensor]]
+        The stack with ``corr_mean`` and ``corr_std`` replaced (each particle's
+        values broadcast over the valid crop), and the per-particle mean and
+        standard deviation, each of shape (n,).
+    """
+    num_particles = refine_stack.particle_stack_dft.shape[0]
+    crop_shape = refine_stack.corr_mean.shape[-2:]
+    means, stds = [], []
+    for i in range(num_particles):
+        mean, std = local_correlation_statistics(
+            particle_image_dft=refine_stack.particle_stack_dft[i],
+            template_dft=refine_stack.template_dft,
+            null_euler_angles=null_euler_angles,
+            defocus_u=refine_stack.defocus_u[i],
+            defocus_v=refine_stack.defocus_v[i],
+            defocus_angle=refine_stack.defocus_angle[i],
+            ctf_kwargs=ctf_kwargs,
+            projective_filter=refine_stack.projective_filters[i],
+            batch_size=batch_size,
+            mag_matrix=refine_stack.mag_matrix,
+        )
+        means.append(mean[0, 0])
+        stds.append(std[0, 0])
+    device = refine_stack.corr_mean.device
+    mean_t = torch.stack(means) if means else torch.empty(0, device=device)
+    std_t = torch.stack(stds) if stds else torch.empty(0, device=device)
+    corr_mean = mean_t[:, None, None].expand(-1, *crop_shape).contiguous()
+    corr_std = std_t[:, None, None].expand(-1, *crop_shape).contiguous()
+    stack = refine_stack._replace(corr_mean=corr_mean, corr_std=corr_std)
+    return stack, (mean_t, std_t)
 
 
 class _ParticleRecord(NamedTuple):
@@ -1151,6 +1245,132 @@ def _iter_refine_particle_correlation_batches(
             crop_h,
             crop_w,
         )
+
+
+def null_orientation_euler_angles(num: int, seed: int = 0) -> torch.Tensor:
+    """Orientations drawn uniformly over SO(3), as Euler angles for refine.
+
+    Parameters
+    ----------
+    num : int
+        Number of orientations.
+    seed : int, optional
+        Seed of the draw, so that a refine is reproducible. Default is 0.
+
+    Returns
+    -------
+    torch.Tensor
+        ``(num, 3)`` float32 Euler angles (``EULER_ANGLE_FMT``, degrees).
+    """
+    generator = torch.Generator().manual_seed(seed)
+    quaternions = torch.randn(num, 4, generator=generator, dtype=torch.float64)
+    quaternions = quaternions / quaternions.norm(dim=-1, keepdim=True)
+    rotmats = roma.unitquat_to_rotmat(quaternions)
+    euler_angles: torch.Tensor = roma.rotmat_to_euler(
+        EULER_ANGLE_FMT, rotmats, degrees=True
+    )
+    return euler_angles.float()
+
+
+def local_correlation_statistics(
+    particle_image_dft: torch.Tensor,
+    template_dft: torch.Tensor,
+    null_euler_angles: torch.Tensor,
+    defocus_u: float | torch.Tensor,
+    defocus_v: float | torch.Tensor,
+    defocus_angle: float | torch.Tensor,
+    ctf_kwargs: dict,
+    projective_filter: torch.Tensor,
+    batch_size: int = 32,
+    mag_matrix: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Correlation mean and standard deviation of one particle under its own filters.
+
+    The filtered particle image is cross-correlated with the template at every
+    orientation in ``null_euler_angles``, at the particle's defocus and through the
+    same projective filter and projection normalization as the refinement. The mean
+    and standard deviation are then taken over those orientations and over every
+    position of the valid cross-correlation window.
+
+    Use this when the particle images are filtered per particle (local whitening).
+    The search's per-pixel statistics were measured under the micrograph's filters,
+    and a box whose own spectrum differs from the micrograph's correlates on another
+    scale, which would otherwise inflate or deflate its z-score. Local whitening
+    flattens each box, so its noise level is one number per particle.
+
+    Pooling over the window matters. The search's per-pixel statistics come from
+    every orientation it searched. A per-pixel estimate from a few hundred or
+    thousand null orientations scatters by a few percent from pixel to pixel, and
+    refinement keeps the best z over the window, so it would favor the positions
+    where the standard deviation came out low.
+
+    Parameters
+    ----------
+    particle_image_dft : torch.Tensor
+        The filtered, real-Fourier transformed square particle image. Shape of
+        (H, H // 2 + 1); H may be odd.
+    template_dft : torch.Tensor
+        The template volume (real-Fourier transformed and fftshifted; may be
+        zero-padded, the template size is taken from ``projective_filter``).
+    null_euler_angles : torch.Tensor
+        Orientations to average over, ``(r, 3)`` Euler angles in degrees
+        (e.g. :func:`null_orientation_euler_angles`).
+    defocus_u, defocus_v, defocus_angle : float
+        The particle's defocus and astigmatism angle.
+    ctf_kwargs : dict
+        Keyword arguments of the CTF calculation.
+    projective_filter : torch.Tensor
+        The particle's projective filter. Shape of (h, w).
+    batch_size : int, optional
+        Orientations per cross-correlation batch. Default is 32.
+    mag_matrix : torch.Tensor | None, optional
+        Anisotropic magnification matrix of shape (2, 2). Default is None.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        Mean and standard deviation, each broadcast to the window's shape
+        (H - h + 1, W - w + 1).
+    """
+    device = particle_image_dft.device
+    zero = torch.zeros(1, device=device)
+    batches = _iter_refine_particle_correlation_batches(
+        particle_image_dft=particle_image_dft,
+        template_dft=template_dft,
+        euler_angles=torch.zeros(3, device=device),
+        euler_angle_offsets=null_euler_angles.to(device),
+        defocus_u=defocus_u,
+        defocus_v=defocus_v,
+        defocus_angle=defocus_angle,
+        defocus_offsets=zero,
+        pixel_size_offsets=zero,
+        ctf_kwargs=ctf_kwargs,
+        projective_filter=projective_filter,
+        batch_size=batch_size,
+        mag_matrix=mag_matrix,
+    )
+    total = torch.zeros((), dtype=torch.float64, device=device)
+    total_sq = torch.zeros((), dtype=torch.float64, device=device)
+    count = 0
+    orientations = 0
+    shape = (1, 1)
+    for _, angles, cross_correlation, crop_h, crop_w in batches:
+        values = cross_correlation.to(torch.float64)
+        total += values.sum()
+        total_sq += values.square().sum()
+        count += values.numel()
+        orientations += len(angles)
+        shape = (crop_h, crop_w)
+    if orientations < 2:
+        raise ValueError("null_euler_angles must hold at least two orientations")
+    mean = total / count
+    std = (total_sq / count - mean.square()).clamp(min=0.0).sqrt()
+    if not std > 0:  # e.g. an all-zero box: z = 0, not inf
+        std = torch.full_like(std, float("inf"))
+    return (
+        mean.float().expand(shape).clone(),
+        std.float().expand(shape).clone(),
+    )
 
 
 def _reduce_refine_best_zscore(

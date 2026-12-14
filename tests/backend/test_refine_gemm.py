@@ -4,11 +4,17 @@ The GEMM scoring must reproduce the FFT engine's normalized cross-correlation, s
 tests compare the two directly on small CPU problems.
 """
 
+from unittest.mock import patch
+
 import pytest
 import roma
 import torch
 
-from leopard_em.backend.core_refine_template import core_refine_template
+from leopard_em.backend.core_refine_template import (
+    core_refine_template,
+    local_correlation_statistics,
+    null_orientation_euler_angles,
+)
 from leopard_em.backend.cross_correlation import (
     do_batched_orientation_cross_correlate_cpu,
 )
@@ -301,7 +307,9 @@ def test_score_hypotheses_gradient_matches_finite_differences():
 #########################################################
 
 
-def _workspace_kwargs(workspace, box: int | None = None) -> dict:
+def _workspace_manager(
+    workspace, box: int | None = None, apply_global_filtering: bool = True
+) -> RefineTemplateManager:
     workspace.df["refined_relative_defocus"] = 0.0
     stack = export_particle_stack(
         workspace.df,
@@ -326,9 +334,26 @@ def _workspace_kwargs(workspace, box: int | None = None) -> dict:
         preprocessing_filters=PreprocessingFilters(),
         computational_config=ComputationalConfigRefine(gpu_ids="cpu"),
         movie_config=MovieConfig(enabled=False),
+        apply_global_filtering=apply_global_filtering,
     )
-    kwargs = manager.make_backend_core_function_kwargs(prefer_refined_angles=False)
-    return kwargs
+    return manager
+
+
+def _workspace_kwargs(
+    workspace, box: int | None = None, apply_global_filtering: bool = True
+) -> dict:
+    manager = _workspace_manager(workspace, box, apply_global_filtering)
+    return manager.make_backend_core_function_kwargs(prefer_refined_angles=False)
+
+
+INDEX_KEYS = (
+    "angle_idx",
+    "refined_pos_y",
+    "refined_pos_x",
+    "refined_defocus_offset",
+    "refined_euler_angles",
+)
+SCORE_KEYS = ("refined_z_score", "refined_cross_correlation")
 
 
 @pytest.mark.parametrize("box", [None, 21])  # the workspace's 20 and an odd box
@@ -383,6 +408,121 @@ def test_core_refine_template_backends_agree(workspace, box):
     )
 
 
+@pytest.mark.parametrize("box", [None, 21])  # the workspace's 20 and an odd box
+def test_backends_agree_with_local_statistics(workspace, box):
+    """#167 on GEMM: per-particle filters and statistics, the same in both backends.
+
+    Particles are filtered one by one (``apply_global_filtering=False``) and each is
+    z-scored with its own correlation mean and std over random null orientations.
+    """
+    kwargs = _workspace_kwargs(workspace, box, apply_global_filtering=False)
+    null_angles = null_orientation_euler_angles(32)
+    crop = kwargs["corr_mean"].shape[-1]
+
+    fft = core_refine_template(**kwargs, backend="fft", null_euler_angles=null_angles)
+    gemm = {
+        "gemm_full": core_refine_template(
+            **kwargs,
+            backend="gemm",
+            shift_search_radius=None,
+            fft_centering=False,
+            null_euler_angles=null_angles,
+        ),
+        "gemm_covering_window": core_refine_template(
+            **kwargs,
+            backend="gemm",
+            shift_search_radius=crop // 2,
+            null_euler_angles=null_angles,
+        ),
+    }
+    for name, result in gemm.items():
+        assert set(result) == set(fft)
+        for key in INDEX_KEYS:
+            torch.testing.assert_close(result[key], fft[key], msg=f"{name} {key}")
+        for key in SCORE_KEYS:
+            torch.testing.assert_close(
+                result[key], fft[key], rtol=1e-4, atol=1e-4, msg=f"{name} {key}"
+            )
+
+    # The z-scores are on the particles' own scale, not the search's
+    search = core_refine_template(**kwargs, backend="fft")
+    assert not torch.allclose(search["refined_z_score"], fft["refined_z_score"])
+    for n in range(kwargs["particle_stack_dft"].shape[0]):
+        mean, std = local_correlation_statistics(
+            particle_image_dft=kwargs["particle_stack_dft"][n],
+            template_dft=kwargs["template_dft"],
+            null_euler_angles=null_angles,
+            defocus_u=kwargs["defocus_u"][n],
+            defocus_v=kwargs["defocus_v"][n],
+            defocus_angle=kwargs["defocus_angle"][n],
+            ctf_kwargs=kwargs["ctf_kwargs"],
+            projective_filter=kwargs["projective_filters"][n],
+            batch_size=8,
+            mag_matrix=kwargs.get("mag_matrix"),
+        )
+        expected_z = (fft["refined_cross_correlation"][n] - mean[0, 0]) / std[0, 0]
+        for result in (fft, *gemm.values()):
+            torch.testing.assert_close(
+                result["refined_z_score"][n], expected_z, rtol=1e-4, atol=1e-4
+            )
+
+    # The default FFT-centered +/- 2 px window never beats the whole crop
+    window = core_refine_template(
+        **kwargs, backend="gemm", null_euler_angles=null_angles
+    )
+    assert (window["refined_z_score"] <= fft["refined_z_score"] + 1e-4).all()
+
+
+@pytest.mark.parametrize("backend", ["gemm", "fft"])
+def test_differentiable_rescore_uses_local_statistics(workspace, backend):
+    kwargs = _workspace_kwargs(workspace, 21, apply_global_filtering=False)
+    kwargs["null_euler_angles"] = null_orientation_euler_angles(16)
+    plain = core_refine_template(**kwargs, backend=backend)
+
+    template_dft = kwargs["template_dft"].clone().requires_grad_()
+    with torch.enable_grad():
+        result = core_refine_template(
+            **{**kwargs, "template_dft": template_dft}, backend=backend
+        )
+        result["refined_z_score"].sum().backward()
+
+    torch.testing.assert_close(result["angle_idx"], plain["angle_idx"])
+    torch.testing.assert_close(
+        result["refined_z_score"].detach(),
+        plain["refined_z_score"],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    assert template_dft.grad is not None
+    assert torch.isfinite(template_dft.grad).all()
+
+
+@pytest.mark.parametrize(
+    ("apply_global_filtering", "orientations", "expected"),
+    [(False, 8, 8), (False, 0, None), (True, 8, None)],
+)
+def test_manager_passes_local_statistics_orientations(
+    workspace, apply_global_filtering, orientations, expected
+):
+    manager = _workspace_manager(workspace, 21, apply_global_filtering)
+    manager.local_statistics_orientations = orientations
+    with patch(
+        "leopard_em.pydantic_models.managers.refine_template_manager."
+        "core_refine_template",
+        return_value={"refined_z_score": torch.zeros(1)},
+    ) as core:
+        for use_differentiable in (False, True):
+            manager.get_refine_result({}, use_differentiable=use_differentiable)
+    for call in core.call_args_list:
+        null_angles = call.kwargs.get("null_euler_angles")
+        if expected is None:
+            assert null_angles is None
+        else:
+            torch.testing.assert_close(
+                null_angles, null_orientation_euler_angles(expected)
+            )
+
+
 def test_core_refine_template_is_differentiable(workspace):
     kwargs = _workspace_kwargs(workspace)
     plain = core_refine_template(**kwargs)
@@ -417,9 +557,14 @@ def test_core_differentiable_refine_is_a_deprecated_alias(workspace):
     )
 
 
+@pytest.mark.parametrize("local_statistics", [False, True])
 @pytest.mark.parametrize("backend", ["gemm", "fft"])
-def test_core_refine_template_particle_batches_match_one_pass(workspace, backend):
-    kwargs = _workspace_kwargs(workspace)
+def test_core_refine_template_particle_batches_match_one_pass(
+    workspace, backend, local_statistics
+):
+    kwargs = _workspace_kwargs(workspace, apply_global_filtering=not local_statistics)
+    if local_statistics:
+        kwargs["null_euler_angles"] = null_orientation_euler_angles(8)
     num_particles = kwargs["particle_stack_dft"].shape[0]
     assert num_particles > 2  # so a batch of 2 leaves a partial last chunk
 
