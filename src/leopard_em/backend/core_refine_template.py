@@ -84,6 +84,22 @@ class _RefineTemplateStackOnDevice(NamedTuple):
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments
+def _check_noise_spectra(
+    noise_spectra: torch.Tensor | None,
+    num_particles: int,
+    filter_shape: tuple[int, ...],
+) -> None:
+    """Raise unless ``noise_spectra`` is None or of shape (N, h, w // 2 + 1)."""
+    if noise_spectra is None:
+        return
+    expected = (num_particles, *filter_shape)
+    if tuple(noise_spectra.shape) != expected:
+        raise ValueError(
+            f"noise_spectra must have shape (N, h, w // 2 + 1) = {expected}, "
+            f"got {tuple(noise_spectra.shape)}"
+        )
+
+
 def _move_refine_template_stack_to_device(
     device: torch.device,
     particle_stack_dft: torch.Tensor,
@@ -330,15 +346,9 @@ def core_refine_template(
         )
     if null_euler_angles is not None and null_euler_angles.shape[0] < 2:
         raise ValueError("null_euler_angles must hold at least two orientations")
-    if noise_spectra is not None and (
-        noise_spectra.shape[0] != particle_stack_dft.shape[0]
-        or noise_spectra.shape[-2:] != projective_filters.shape[-2:]
-    ):
-        raise ValueError(
-            f"noise_spectra must have shape (N, h, w // 2 + 1) = "
-            f"({particle_stack_dft.shape[0]}, {tuple(projective_filters.shape[-2:])}), "
-            f"got {tuple(noise_spectra.shape)}"
-        )
+    _check_noise_spectra(
+        noise_spectra, particle_stack_dft.shape[0], projective_filters.shape[-2:]
+    )
 
     # Convert single device to list for consistent handling
     if isinstance(device, torch.device):

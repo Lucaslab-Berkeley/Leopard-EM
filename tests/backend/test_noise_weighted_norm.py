@@ -314,6 +314,9 @@ def test_noise_spectra_with_local_statistics(workspace):
 
 
 @pytest.mark.parametrize("backend", ["gemm", "fft"])
+# On macOS runners without Metal 2.0, autograd's first backward() warns once
+# ("Skipping device ..."), which filterwarnings = error would turn into a failure.
+@pytest.mark.filterwarnings("ignore:Skipping device:UserWarning")
 def test_differentiable_rescore_uses_noise_spectra(workspace, backend):
     kwargs = _workspace_kwargs(workspace, 21)
     h = int(kwargs["projective_filters"].shape[-2])
