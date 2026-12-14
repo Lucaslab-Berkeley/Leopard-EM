@@ -18,7 +18,12 @@ patch of the particle image at shift ``s``. With RFFT Hermitian weights ``W`` an
     power[o, f]  =    sum_k |X_o(k)|^2 * W_k T_f(k)^2        / hw     sum of p_of^2
 
 where ``p_of`` is the real-space projection and ``E`` the DFT of the edge-pixel mask
-used by :func:`leopard_em.backend.utils.normalize_template_projection`. The bracketed
+used by :func:`leopard_em.backend.utils.normalize_template_projection`. With a noise
+power spectrum ``S`` of the particle's patches, the noise-weighted normalization uses
+``power[o, f] = sum_k |X_o(k)|^2 * W_k T_f(k)^2 S_k / hw`` instead (the noise variance
+of ``raw``; ``S = 1`` is white noise), so the correlation has unit variance on noise
+whatever the image spectrum (see
+:func:`leopard_em.backend.utils.noise_weighted_power`). The bracketed
 factors do not depend on the orientation, so each line is one real GEMM over the
 ``2 * h * (w // 2 + 1)`` interleaved (real, imag) coefficients. The projection
 normalization (edge-mean subtraction, padded variance, zeroed DC of the padded
@@ -275,7 +280,9 @@ class ShiftOperands(NamedTuple):
 
 
 def build_filter_operands(
-    filters: torch.Tensor, template_shape: tuple[int, int]
+    filters: torch.Tensor,
+    template_shape: tuple[int, int],
+    noise_spectrum: torch.Tensor | None = None,
 ) -> FilterOperands:
     """Build the shift-independent operands for one particle's filters.
 
@@ -285,6 +292,10 @@ def build_filter_operands(
         Combined projective filter * CTF, shape (F, h, w // 2 + 1).
     template_shape : tuple[int, int]
         Template shape (h, w).
+    noise_spectrum : torch.Tensor | None, optional
+        Noise power spectrum of the particle's patches, shape (h, w // 2 + 1), for
+        the noise-weighted normalization (see the module docstring). None (default)
+        normalizes by the projection's sum of squares.
 
     Returns
     -------
@@ -297,7 +308,10 @@ def build_filter_operands(
     weighted = weights * filters
     edge = edge_mask_rfft(template_shape, filters.device)
     b_edge = _interleaved(weighted * edge).T  # conj(W T conj(E)) = W T E
-    b_pow = (weighted * filters).reshape(num_filters, -1).T
+    power_weights = weighted * filters
+    if noise_spectrum is not None:
+        power_weights = power_weights * noise_spectrum
+    b_pow = power_weights.reshape(num_filters, -1).T
     return FilterOperands(weighted, b_edge, b_pow)
 
 
@@ -473,6 +487,7 @@ def gemm_search_particle(
     shift_search_radius: int | None,
     orientation_batch_size: int,
     max_recenters: int = 2,
+    noise_spectrum: torch.Tensor | None = None,
 ) -> GemmSearchResult:
     """Max z-score search over orientation, filter, and shift for one particle.
 
@@ -509,6 +524,9 @@ def gemm_search_particle(
     max_recenters : int, optional
         Maximum number of window re-centerings before falling back to the whole valid
         crop. Default is 2.
+    noise_spectrum : torch.Tensor | None, optional
+        Noise power spectrum of the particle's patches, shape (h, w // 2 + 1), for the
+        noise-weighted normalization. Default None (sum of squares).
 
     Returns
     -------
@@ -520,7 +538,7 @@ def gemm_search_particle(
         int(filters.shape[-2]),
         2 * (int(filters.shape[-1]) - 1),
     )
-    filter_operands = build_filter_operands(filters, template_shape)
+    filter_operands = build_filter_operands(filters, template_shape, noise_spectrum)
 
     num_orient = rotation_matrices.shape[0]
     num_k = filters.shape[-2] * filters.shape[-1]
@@ -610,6 +628,7 @@ def score_hypotheses(
     particle_images_dft: torch.Tensor,
     positions: torch.Tensor,
     mag_matrix: torch.Tensor | None = None,
+    noise_spectra: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Normalized cross-correlation of one hypothesis per particle (differentiable).
 
@@ -631,6 +650,9 @@ def score_hypotheses(
         Integer (y, x) positions in the valid crop, shape (N, 2).
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). Default is None.
+    noise_spectra : torch.Tensor | None, optional
+        One noise power spectrum per particle, shape (N, h, w // 2 + 1), for the
+        noise-weighted normalization. Default None (sum of squares).
 
     Returns
     -------
@@ -661,7 +683,10 @@ def score_hypotheses(
 
     raw = (slices * weighted * patch_dft.conj()).real.sum(dim=(-2, -1))
     edge = (slices * weighted * edge_dft.conj()).real.sum(dim=(-2, -1))
-    power = ((slices.real**2 + slices.imag**2) * weighted * filters).sum(dim=(-2, -1))
+    power_weights = weighted * filters
+    if noise_spectra is not None:
+        power_weights = power_weights * noise_spectra
+    power = ((slices.real**2 + slices.imag**2) * power_weights).sum(dim=(-2, -1))
 
     cc = normalize_gemm_correlation(
         raw[:, None],

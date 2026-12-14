@@ -4,6 +4,7 @@ import torch
 from torch_fourier_shell_correlation import fsc
 
 from leopard_em.backend.utils import (
+    noise_weighted_power,
     normalize_template_projection,
     normalize_template_projection_compiled,
 )
@@ -218,6 +219,7 @@ def do_batched_orientation_cross_correlate(
     requires_grad: bool = False,
     mag_matrix: torch.Tensor | None = None,
     image_shape_real: tuple[int, int] | None = None,
+    noise_spectrum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Batched projection and cross-correlation with fixed (batched) filters.
 
@@ -259,6 +261,12 @@ def do_batched_orientation_cross_correlate(
         True real-space shape ``(H, W)`` of the image. When None, it is inferred from
         ``image_dft`` assuming an untransposed ``(H, W // 2 + 1)`` RFFT layout.
         Default is None.
+    noise_spectrum : torch.Tensor | None, optional
+        Noise power spectrum of the image's template-sized patches, shape
+        (h, w // 2 + 1), RFFT and not fftshifted. If given (with
+        ``apply_normalization``), each projection is normalized by its noise-weighted
+        power (:func:`~leopard_em.backend.utils.noise_weighted_power`) instead of its
+        sum of squares. Default is None.
 
     Returns
     -------
@@ -304,6 +312,11 @@ def do_batched_orientation_cross_correlate(
 
     # Apply the projective filters on a new batch dimension
     fourier_slice = fourier_slice[None, None, ...] * projective_filters[:, :, None, ...]
+    noise_power = None
+    if apply_normalization and noise_spectrum is not None:
+        noise_power = noise_weighted_power(
+            fourier_slice, noise_spectrum, projection_shape_real
+        )
 
     # Inverse Fourier transform into real space and normalize
     projections = torch.fft.irfftn(fourier_slice, dim=(-2, -1))
@@ -314,6 +327,7 @@ def do_batched_orientation_cross_correlate(
             projections,
             projection_shape_real,
             image_shape_real,
+            noise_power,
         )
 
     for j in range(num_defocus):
@@ -346,6 +360,33 @@ def do_batched_orientation_cross_correlate(
     return cross_correlation
 
 
+def _filtered_template_slices(
+    template_dft: torch.Tensor,
+    rotation_matrices: torch.Tensor,
+    projective_filters: torch.Tensor,
+    mag_matrix: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Filtered template slices before the inverse transform (DC at ``[0, 0]``).
+
+    Template-size central slices (a padded volume cropped, the magnification
+    transform applied when given), DC removed, contrast flipped and the projective
+    filters applied on a new orientation dimension: shape
+    (..., orientations, h, w // 2 + 1) for filters of shape (..., h, w // 2 + 1).
+    """
+    fourier_slice = extract_template_fourier_slices(
+        template_dft=template_dft,
+        rotation_matrices=rotation_matrices,
+        projection_shape=projection_shape_from_filters(projective_filters),
+        mag_matrix=mag_matrix,
+    )
+    fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,))
+    fourier_slice[..., 0, 0] = 0 + 0j  # zero out the DC component (mean zero)
+    fourier_slice *= -1  # flip contrast
+
+    # Apply the projective filters on a new orientation dimension
+    return fourier_slice * projective_filters[..., None, :, :]
+
+
 # pylint: disable=E1102
 def do_batched_orientation_cross_correlate_cpu(
     image_dft: torch.Tensor,
@@ -355,6 +396,7 @@ def do_batched_orientation_cross_correlate_cpu(
     apply_normalization: bool = True,
     mag_matrix: torch.Tensor | None = None,
     image_shape_real: tuple[int, int] | None = None,
+    noise_spectrum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Same as `do_streamed_orientation_cross_correlate` but on the CPU.
 
@@ -388,6 +430,9 @@ def do_batched_orientation_cross_correlate_cpu(
         True real-space shape ``(H, W)`` of the image. When None, it is inferred from
         ``image_dft`` assuming an untransposed ``(H, W // 2 + 1)`` RFFT layout.
         Default is None.
+    noise_spectrum : torch.Tensor | None, optional
+        Noise power spectrum of the image's template-sized patches; see
+        :func:`do_batched_orientation_cross_correlate`. Default is None.
 
     Returns
     -------
@@ -400,22 +445,15 @@ def do_batched_orientation_cross_correlate_cpu(
 
     projection_shape_real = projection_shape_from_filters(projective_filters)
 
-    # Extract template-size central slices (cropping a padded volume and
-    # applying the anisotropic magnification transform when provided)
-    fourier_slice = extract_template_fourier_slices(
-        template_dft=template_dft,
-        rotation_matrices=rotation_matrices,
-        projection_shape=projection_shape_real,
-        mag_matrix=mag_matrix,
+    # Filtered projections, before normalization
+    fourier_slice = _filtered_template_slices(
+        template_dft, rotation_matrices, projective_filters, mag_matrix
     )
-    fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,))
-    fourier_slice[..., 0, 0] = 0 + 0j  # zero out the DC component (mean zero)
-    fourier_slice *= -1  # flip contrast
-
-    # Apply the projective filters on a new batch dimension
-    fourier_slice = fourier_slice[None, None, ...] * projective_filters[:, :, None, ...]
-
-    # Inverse Fourier transform into real space and normalize
+    noise_power = None
+    if apply_normalization and noise_spectrum is not None:
+        noise_power = noise_weighted_power(
+            fourier_slice, noise_spectrum, projection_shape_real
+        )
     projections = torch.fft.irfftn(fourier_slice, dim=(-2, -1))
     projections = torch.fft.ifftshift(projections, dim=(-2, -1))
 
@@ -424,6 +462,7 @@ def do_batched_orientation_cross_correlate_cpu(
             projections,
             projection_shape_real,
             image_shape_real,
+            noise_power,
         )
 
     # Padded forward Fourier transform for cross-correlation

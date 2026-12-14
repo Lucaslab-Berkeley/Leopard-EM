@@ -10,6 +10,7 @@ from torch_motion_correction.deformation_field import DeformationField
 
 from leopard_em.backend.core_refine_template import (
     core_refine_template,
+    estimate_noise_spectra,
     null_orientation_euler_angles,
 )
 from leopard_em.pydantic_models.config import (
@@ -38,6 +39,7 @@ from leopard_em.pydantic_models.data_structures.particle_stack.export import (
     check_output_not_input,
 )
 from leopard_em.pydantic_models.formats import (
+    LARGE_STD_PADDING,
     REFINED_DF_COLUMN_ORDER,
     result_column_order,
 )
@@ -50,6 +52,7 @@ from leopard_em.utils.data_io import (
     load_template_tensor,
     read_particle_shifts_from_csv,
 )
+from leopard_em.utils.fourier_slice import projection_shape_from_filters
 
 
 class RefineTemplateManager(BaseModel2DTM):
@@ -90,6 +93,23 @@ class RefineTemplateManager(BaseModel2DTM):
         ``run_differentiable_refine``, where the statistics carry no gradient.
         Default is 256, about a third of the cost of 1024 with z-scores within
         about 1 % of 1024's.
+    projection_normalization : Literal["euclidean", "noise_weighted"]
+        How each filtered template projection is normalized. ``"euclidean"``
+        (default) divides by its sum of squares: the correlation is unit-variance on
+        noise only if the whitened image is flat where the projection has power, and
+        the CTF puts that power on residual Thon rings and on the whitening's radial
+        error, ~1.02-1.05 too wide. ``"noise_weighted"`` divides by
+        ``sqrt(sum_k W_k |P_k|^2 S_k / (h w))``, with ``S`` the whitened particle
+        images' noise power spectrum on the template grid, pooled per micrograph
+        (:func:`~leopard_em.backend.core_refine_template.estimate_noise_spectra`),
+        each box's periodogram divided by the square of the correlation statistics'
+        standard deviation around it (the mean of ``corr_std`` over its valid crop):
+        the correlation is unit-variance on noise where that deviation is 1, so the
+        refined z is unit-variance on noise. Use it when the particle stack's
+        correlation statistics are on that scale (``corr_std`` ~ 1 on noise, e.g. a
+        search that normalizes by its own noise curves and exports its maps relative
+        to their median); a search with ``"euclidean"`` correlations has the
+        sum-of-squares factor in its statistics already.
     template_volume : ExcludedTensor
         The template volume tensor (excluded from serialization).
     movie_config : MovieConfig
@@ -131,6 +151,7 @@ class RefineTemplateManager(BaseModel2DTM):
         default_factory=PositionRefinementConfig
     )
     local_statistics_orientations: int = Field(default=256, ge=0)
+    projection_normalization: Literal["euclidean", "noise_weighted"] = "euclidean"
 
     # Excluded tensors
     template_volume: ExcludedTensor
@@ -478,6 +499,8 @@ class RefineTemplateManager(BaseModel2DTM):
             refine_options["null_euler_angles"] = null_orientation_euler_angles(
                 self.local_statistics_orientations
             )
+        if self.projection_normalization == "noise_weighted":
+            refine_options["noise_spectra"] = self.noise_spectra(backend_kwargs)
         if use_differentiable:
             with torch.enable_grad():
                 tensor_result: dict[str, np.ndarray | torch.Tensor] = {
@@ -487,6 +510,55 @@ class RefineTemplateManager(BaseModel2DTM):
 
         result = core_refine_template(**refine_options, **backend_kwargs)
         return {k: v.cpu().numpy() for k, v in result.items()}
+
+    def noise_spectra(self, backend_kwargs: dict) -> torch.Tensor:
+        """Noise power spectra of the backend's particle images, one per micrograph.
+
+        See
+        :func:`~leopard_em.backend.core_refine_template.estimate_noise_spectra`. The
+        particles are pooled by ``micrograph_path`` when the particle stack has one
+        row per backend particle, else all together. Each periodogram is weighted by
+        ``1 / sigma^2``, ``sigma`` the mean of the particle's ``corr_std`` over its
+        valid crop (padded values left out; a particle with none is left out of the
+        pool).
+
+        Parameters
+        ----------
+        backend_kwargs : dict
+            The backend keyword arguments (``particle_stack_dft`` and
+            ``projective_filters``).
+
+        Returns
+        -------
+        torch.Tensor
+            Shape ``(N, h, w // 2 + 1)``.
+        """
+        particle_stack_dft = backend_kwargs["particle_stack_dft"].detach()
+        filters = backend_kwargs["projective_filters"]
+        template_shape = projection_shape_from_filters(filters)
+        groups = None
+        num = particle_stack_dft.shape[0]
+        try:
+            paths = self.particle_stack["micrograph_path"]
+        except KeyError:
+            paths = None
+        if paths is not None and len(paths) == num:
+            codes, _ = pd.factorize(paths.astype(str))
+            groups = torch.as_tensor(codes, device=particle_stack_dft.device)
+        with torch.no_grad():
+            std = backend_kwargs["corr_std"].detach().to(torch.float64)
+            valid = torch.isfinite(std) & (std > 0) & (std < LARGE_STD_PADDING / 2)
+            count = valid.flatten(1).sum(dim=1)
+            mean = torch.where(valid, std, 0.0).flatten(1).sum(dim=1) / count.clamp(
+                min=1
+            )
+            weights = torch.where(count > 0, 1.0 / mean.square(), 0.0)
+            return estimate_noise_spectra(
+                particle_stack_dft,
+                template_shape,
+                groups,
+                weights=weights.to(particle_stack_dft.device),
+            )
 
     # pylint: disable=too-many-locals
     def refine_result_to_dataframe(

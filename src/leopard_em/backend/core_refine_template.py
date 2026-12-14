@@ -33,6 +33,7 @@ from leopard_em.backend.slice_kernels import (
 from leopard_em.backend.utils import (
     EULER_ANGLE_FMT,
     combine_euler_angles,
+    noise_weighted_power,
     normalize_template_projection,
 )
 from leopard_em.utils.cross_correlation import handle_correlation_mode
@@ -79,6 +80,7 @@ class _RefineTemplateStackOnDevice(NamedTuple):
     corr_std: torch.Tensor
     projective_filters: torch.Tensor
     mag_matrix: torch.Tensor | None
+    noise_spectra: torch.Tensor | None = None  # (n, h, w // 2 + 1)
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -98,6 +100,7 @@ def _move_refine_template_stack_to_device(
     corr_std: torch.Tensor,
     projective_filters: torch.Tensor,
     mag_matrix: torch.Tensor | None,
+    noise_spectra: torch.Tensor | None = None,
 ) -> _RefineTemplateStackOnDevice:
     """Move stack, template, and search grids to ``device`` (refine and inspect)."""
     return _RefineTemplateStackOnDevice(
@@ -115,6 +118,7 @@ def _move_refine_template_stack_to_device(
         corr_std=corr_std.to(device),
         projective_filters=projective_filters.to(device),
         mag_matrix=mag_matrix.to(device) if mag_matrix is not None else None,
+        noise_spectra=noise_spectra.to(device) if noise_spectra is not None else None,
     )
 
 
@@ -181,6 +185,7 @@ def core_refine_template(
     fft_centering: bool = True,
     particle_batch_size: int | None = None,
     null_euler_angles: torch.Tensor | None = None,  # (r, 3)
+    noise_spectra: torch.Tensor | None = None,  # (N, h, w // 2 + 1)
 ) -> dict[str, torch.Tensor]:
     """Refine the orientation, defocus, pixel size, and position of particles.
 
@@ -282,6 +287,18 @@ def core_refine_template(
         backends (and the GEMM backend's FFT centering) use these statistics; the
         differentiable re-score treats them as constants. If None (default),
         ``corr_mean`` and ``corr_std`` are used.
+    noise_spectra : torch.Tensor | None, optional
+        One noise power spectrum per particle, shape (N, h, w // 2 + 1) on the
+        projective filters' grid, as :func:`estimate_noise_spectra` returns. If given,
+        each projection is normalized by its noise-weighted power
+        ``sum_k W_k |P_k|^2 S_k / (h w)`` instead of its sum of squares, in both
+        backends, the FFT centering, the local statistics and the differentiable
+        re-score. The correlation then has unit variance on noise whatever the
+        whitened image's spectrum; with the sum of squares it has unit variance only
+        if that spectrum is flat where the filtered projections put their power (the
+        CTF makes it ~1.02-1.05 otherwise). Use it with statistics that are
+        unit-variance on noise (``corr_std`` ~ 1), not with statistics measured on
+        sum-of-squares correlations, which already contain that factor. Default None.
 
     Returns
     -------
@@ -313,6 +330,15 @@ def core_refine_template(
         )
     if null_euler_angles is not None and null_euler_angles.shape[0] < 2:
         raise ValueError("null_euler_angles must hold at least two orientations")
+    if noise_spectra is not None and (
+        noise_spectra.shape[0] != particle_stack_dft.shape[0]
+        or noise_spectra.shape[-2:] != projective_filters.shape[-2:]
+    ):
+        raise ValueError(
+            f"noise_spectra must have shape (N, h, w // 2 + 1) = "
+            f"({particle_stack_dft.shape[0]}, {tuple(projective_filters.shape[-2:])}), "
+            f"got {tuple(noise_spectra.shape)}"
+        )
 
     # Convert single device to list for consistent handling
     if isinstance(device, torch.device):
@@ -337,6 +363,7 @@ def core_refine_template(
         "ctf_kwargs": ctf_kwargs,
         "projective_filters": projective_filters,
         "mag_matrix": mag_matrix,
+        "noise_spectra": noise_spectra,
     }
     differentiable = torch.is_grad_enabled() and _any_requires_grad(inputs)
 
@@ -493,6 +520,9 @@ def _differentiable_rescore(
     defocus_angle = inputs["defocus_angle"].to(device)
     defocus_offsets = inputs["defocus_offsets"].to(device)
     pixel_size_offsets = inputs["pixel_size_offsets"].to(device)
+    noise_spectra = inputs.get("noise_spectra")
+    if noise_spectra is not None:
+        noise_spectra = noise_spectra.to(device)
 
     prior = roma.euler_to_rotmat(
         EULER_ANGLE_FMT, inputs["euler_angles"].to(device), degrees=True
@@ -532,6 +562,9 @@ def _differentiable_rescore(
                 particle_images_dft=particle_stack_dft[start:stop],
                 positions=positions[start:stop],
                 mag_matrix=mag_matrix,
+                noise_spectra=(
+                    noise_spectra[start:stop] if noise_spectra is not None else None
+                ),
             )
         )
     cc = torch.cat(cross_correlation)
@@ -561,6 +594,7 @@ def construct_multi_gpu_refine_template_kwargs(
     devices: list[torch.device],
     num_cuda_streams: int,
     mag_matrix: torch.Tensor | None = None,
+    noise_spectra: torch.Tensor | None = None,
 ) -> list[dict]:
     """Split particle stack between requested devices.
 
@@ -601,6 +635,9 @@ def construct_multi_gpu_refine_template_kwargs(
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). If None,
         no magnification transform is applied. Default is None.
+    noise_spectra : torch.Tensor | None, optional
+        Per-particle noise power spectra (see :func:`core_refine_template`). Default
+        is None.
 
     Returns
     -------
@@ -666,6 +703,8 @@ def construct_multi_gpu_refine_template_kwargs(
             "device": device,
             "mag_matrix": mag_matrix.cpu() if mag_matrix is not None else None,
         }
+        if noise_spectra is not None:
+            kwargs["noise_spectra"] = noise_spectra[start_idx:end_idx].cpu()
 
         kwargs_per_device.append(kwargs)
         start_idx = end_idx
@@ -700,6 +739,7 @@ def _core_refine_template_single_gpu(
     fft_centering: bool = True,
     particle_batch_size: int | None = None,
     null_euler_angles: torch.Tensor | None = None,
+    noise_spectra: torch.Tensor | None = None,
 ) -> None:
     """Run refine template on a subset of particles on a single GPU.
 
@@ -759,6 +799,9 @@ def _core_refine_template_single_gpu(
     null_euler_angles : torch.Tensor | None, optional
         Orientations for per-particle correlation statistics; see
         :func:`core_refine_template`. Default is None.
+    noise_spectra : torch.Tensor | None, optional
+        Noise power spectra of the particles in this subset; see
+        :func:`core_refine_template`. Default is None.
     """
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -793,6 +836,7 @@ def _core_refine_template_single_gpu(
             corr_std[chunk],
             projective_filters[chunk],
             mag_matrix,
+            noise_spectra[chunk] if noise_spectra is not None else None,
         )
         with torch.no_grad():
             local_stats = None
@@ -870,6 +914,7 @@ def _with_local_correlation_statistics(
             projective_filter=refine_stack.projective_filters[i],
             batch_size=batch_size,
             mag_matrix=refine_stack.mag_matrix,
+            noise_spectrum=_noise_spectrum(refine_stack, i),
         )
         means.append(mean[0, 0])
         stds.append(std[0, 0])
@@ -941,6 +986,15 @@ def _records_to_result(
     }
 
 
+def _noise_spectrum(
+    refine_stack: _RefineTemplateStackOnDevice, index: int
+) -> torch.Tensor | None:
+    """Particle ``index``'s noise power spectrum, or None (sum-of-squares norm)."""
+    if refine_stack.noise_spectra is None:
+        return None
+    return refine_stack.noise_spectra[index]
+
+
 def _refine_stack_fft(
     refine_stack: _RefineTemplateStackOnDevice,
     ctf_kwargs: dict,
@@ -979,6 +1033,7 @@ def _refine_stack_fft(
                 projective_filter=refine_stack.projective_filters[i],
                 batch_size=batch_size,
                 mag_matrix=refine_stack.mag_matrix,
+                noise_spectrum=_noise_spectrum(refine_stack, i),
             )
         records.append(
             _ParticleRecord(
@@ -1050,6 +1105,7 @@ def _fft_centering_positions(
         mode="valid",
         batch_size=max(1, batch_size),
         mag_matrix=refine_stack.mag_matrix,
+        noise_spectra=refine_stack.noise_spectra,
     )
     z_score = (cross_correlation - refine_stack.corr_mean) / refine_stack.corr_std
     flat = z_score.flatten(1).argmax(dim=1)
@@ -1136,6 +1192,7 @@ def _refine_stack_gemm(
             center=centers[i],
             shift_search_radius=shift_search_radius,
             orientation_batch_size=max(1, batch_size),
+            noise_spectrum=_noise_spectrum(refine_stack, i),
         )
         records.append(
             _ParticleRecord(
@@ -1167,6 +1224,7 @@ def _iter_refine_particle_correlation_batches(
     batch_size: int = 32,
     mag_matrix: torch.Tensor | None = None,
     apply_projection_normalization: bool = True,
+    noise_spectrum: torch.Tensor | None = None,
 ) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, int, int]]:
     """Yield batched local correlations for one particle using refine semantics.
 
@@ -1224,6 +1282,7 @@ def _iter_refine_particle_correlation_batches(
                 apply_normalization=apply_projection_normalization,
                 mag_matrix=mag_matrix,
                 image_shape_real=(img_h, img_w),
+                noise_spectrum=noise_spectrum,
             )
         else:
             cross_correlation = do_batched_orientation_cross_correlate_cpu(
@@ -1234,6 +1293,7 @@ def _iter_refine_particle_correlation_batches(
                 apply_normalization=apply_projection_normalization,
                 mag_matrix=mag_matrix,
                 image_shape_real=(img_h, img_w),
+                noise_spectrum=noise_spectrum,
             )
 
         cross_correlation = cross_correlation[..., :crop_h, :crop_w]
@@ -1245,6 +1305,106 @@ def _iter_refine_particle_correlation_batches(
             crop_h,
             crop_w,
         )
+
+
+def estimate_noise_spectra(
+    particle_stack_dft: torch.Tensor,
+    template_shape: tuple[int, int],
+    groups: torch.Tensor | None = None,
+    batch_size: int = 64,
+    weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    r"""Noise power spectra of the particles' template-sized patches, pooled per group.
+
+    The periodogram of each filtered particle image's central ``(h, w)`` patch, on the
+    template's RFFT grid (DC at ``[0, 0]``), averaged over the particles of each group
+    (e.g. one micrograph). Units: :math:`H W |G_k|^2 / (h w)` for the patch DFT
+    :math:`G` and the ``(H, W)`` particle box, so white noise at the level that
+    :func:`~leopard_em.backend.utils.normalize_template_projection` assumes (pixel
+    variance :math:`1 / (H W)`, a unit-variance correlation) gives ``1``.
+
+    With these spectra, :func:`core_refine_template`'s ``noise_spectra`` makes each
+    correlation unit-variance on noise. The spectrum is the image's own, not a radial
+    average: residual Thon rings that line up with the template's CTF matter. It is
+    not smoothed either, because the rings at high defocus are a few bins apart. The
+    periodograms are pooled per group, never per particle, so one box's own noise does
+    not set its own scale. A particle's signal adds about ``z^2 / (n N_eff)`` to its
+    group's spectrum (``n`` particles, ``N_eff`` the effective number of frequencies
+    of the filtered template, ~1e4), which is negligible.
+
+    Parameters
+    ----------
+    particle_stack_dft : torch.Tensor
+        Filtered particle images, RFFT of square ``(H, H)`` boxes, shape
+        ``(N, H, H // 2 + 1)`` (as passed to :func:`core_refine_template`).
+    template_shape : tuple[int, int]
+        Real-space template (projection) shape ``(h, w)``.
+    groups : torch.Tensor | None, optional
+        Integer group label of each particle, shape ``(N,)``. Particles with the same
+        label share one pooled spectrum. None pools all particles. Default None.
+    batch_size : int, optional
+        Particles transformed at once. Default 64.
+    weights : torch.Tensor | None, optional
+        Per-particle factors, shape ``(N,)``, applied to each periodogram before
+        pooling; particles with a weight of 0 are left out of their group's mean (a
+        group with none left keeps its unweighted mean). With ``1 / sigma^2``, for
+        ``sigma`` the correlation statistics' standard deviation around each
+        particle, every box is put on the statistics' reference noise level: the
+        correlation is then unit-variance where ``sigma = 1``, so ``z`` has unit
+        variance wherever the statistics follow the local noise, however the
+        particles are spread over the micrograph. Default None (plain mean).
+
+    Returns
+    -------
+    torch.Tensor
+        Shape ``(N, h, w // 2 + 1)``, float32, on ``particle_stack_dft``'s device:
+        each particle's group spectrum.
+    """
+    num = particle_stack_dft.shape[0]
+    device = particle_stack_dft.device
+    img_h, img_w = square_image_shape_from_rfft(particle_stack_dft)
+    h, w = (int(v) for v in template_shape)
+    if h > img_h or w > img_w:
+        raise ValueError(f"template {template_shape} is larger than the box")
+    if groups is None:
+        groups = torch.zeros(num, dtype=torch.long, device=device)
+    groups = torch.as_tensor(groups, device=device).long()
+    if groups.shape != (num,):
+        raise ValueError(f"groups must have shape ({num},), got {tuple(groups.shape)}")
+    labels, inverse = torch.unique(groups, return_inverse=True)
+    y0, x0 = (img_h - h) // 2, (img_w - w) // 2
+    scale = (img_h * img_w) / (h * w)
+
+    if weights is None:
+        weights = torch.ones(num, dtype=torch.float64, device=device)
+    weights = torch.as_tensor(weights, device=device).to(torch.float64)
+    if weights.shape != (num,) or not bool(torch.isfinite(weights).all()):
+        raise ValueError(f"weights must be {num} finite values")
+    if bool((weights < 0).any()):
+        raise ValueError("weights must be >= 0")
+
+    shape = (len(labels), h, w // 2 + 1)
+    sums = torch.zeros(shape, dtype=torch.float64, device=device)
+    plain = torch.zeros(shape, dtype=torch.float64, device=device)
+    for start in range(0, num, max(1, batch_size)):
+        stop = min(start + max(1, batch_size), num)
+        images = torch.fft.irfftn(
+            particle_stack_dft[start:stop], s=(img_h, img_w), dim=(-2, -1)
+        )
+        patches = images[:, y0 : y0 + h, x0 : x0 + w]
+        power = torch.fft.rfftn(patches, dim=(-2, -1)).abs().square() * scale
+        power = power.to(torch.float64)
+        sums.index_add_(0, inverse[start:stop], power * weights[start:stop, None, None])
+        plain.index_add_(0, inverse[start:stop], power)
+    used = torch.bincount(inverse, weights=(weights > 0).to(torch.float64))
+    used = torch.cat([used, used.new_zeros(len(labels) - used.numel())])
+    counts = torch.bincount(inverse, minlength=len(labels)).to(sums.dtype)
+    pooled = torch.where(
+        used[:, None, None] > 0,
+        sums / used.clamp(min=1)[:, None, None],
+        plain / counts[:, None, None],
+    ).to(torch.float32)
+    return pooled[inverse]
 
 
 def null_orientation_euler_angles(num: int, seed: int = 0) -> torch.Tensor:
@@ -1283,6 +1443,7 @@ def local_correlation_statistics(
     projective_filter: torch.Tensor,
     batch_size: int = 32,
     mag_matrix: torch.Tensor | None = None,
+    noise_spectrum: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Correlation mean and standard deviation of one particle under its own filters.
 
@@ -1325,6 +1486,9 @@ def local_correlation_statistics(
         Orientations per cross-correlation batch. Default is 32.
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). Default is None.
+    noise_spectrum : torch.Tensor | None, optional
+        The particle's noise power spectrum, for the noise-weighted projection
+        normalization (see :func:`core_refine_template`). Default is None.
 
     Returns
     -------
@@ -1348,6 +1512,7 @@ def local_correlation_statistics(
         projective_filter=projective_filter,
         batch_size=batch_size,
         mag_matrix=mag_matrix,
+        noise_spectrum=noise_spectrum,
     )
     total = torch.zeros((), dtype=torch.float64, device=device)
     total_sq = torch.zeros((), dtype=torch.float64, device=device)
@@ -1450,6 +1615,7 @@ def _core_refine_template_single_thread(
     projective_filter: torch.Tensor,
     batch_size: int = 32,
     mag_matrix: torch.Tensor | None = None,
+    noise_spectrum: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Run the single-threaded core refine template function.
 
@@ -1489,6 +1655,9 @@ def _core_refine_template_single_thread(
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). If None,
         no magnification transform is applied. Default is None.
+    noise_spectrum : torch.Tensor | None, optional
+        The particle's noise power spectrum (see :func:`core_refine_template`).
+        Default is None.
 
     Returns
     -------
@@ -1509,6 +1678,7 @@ def _core_refine_template_single_thread(
         projective_filter=projective_filter,
         batch_size=batch_size,
         mag_matrix=mag_matrix,
+        noise_spectrum=noise_spectrum,
     )
 
     return _reduce_refine_best_zscore(
@@ -1529,6 +1699,7 @@ def cross_correlate_particle_stack(
     mode: Literal["valid", "same"] = "valid",
     batch_size: int = 1024,
     mag_matrix: torch.Tensor | None = None,
+    noise_spectra: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Cross-correlate a stack of particle images against a template.
 
@@ -1560,6 +1731,10 @@ def cross_correlate_particle_stack(
     mag_matrix : torch.Tensor | None, optional
         Anisotropic magnification matrix of shape (2, 2). If None,
         no magnification transform is applied. Default is None.
+    noise_spectra : torch.Tensor | None, optional
+        One noise power spectrum per particle, shape (N, h, w // 2 + 1), for the
+        noise-weighted projection normalization (see :func:`core_refine_template`).
+        Default is None (sum of squares).
 
     Returns
     -------
@@ -1614,12 +1789,19 @@ def cross_correlate_particle_stack(
         fourier_slice[..., 0, 0] = 0 + 0j  # zero out the DC component (mean zero)
         fourier_slice *= -1  # flip contrast
         fourier_slice *= batch_projective_filters
+        noise_power = None
+        if noise_spectra is not None:
+            noise_power = noise_weighted_power(
+                fourier_slice,
+                noise_spectra[i : i + batch_size],
+                (template_h, template_w),
+            )
 
         # Inverse Fourier transform and normalize the projection
         projections = torch.fft.irfftn(fourier_slice, dim=(-2, -1))
         projections = torch.fft.ifftshift(projections, dim=(-2, -1))
         projections = normalize_template_projection(
-            projections, (template_h, template_w), (image_h, image_w)
+            projections, (template_h, template_w), (image_h, image_w), noise_power
         )
 
         # Padded forward FFT and cross-correlate
