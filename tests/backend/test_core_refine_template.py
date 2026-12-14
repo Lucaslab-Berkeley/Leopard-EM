@@ -16,6 +16,7 @@ from leopard_em.backend.core_refine_template import (
     _reduce_refine_best_zscore,
     core_refine_template,
 )
+from leopard_em.utils.fourier_slice import volume_to_rfft_fourier_slice
 
 # Shapes for the synthetic search space.
 N_PX, N_DEF, CROP_H, CROP_W = 2, 3, 4, 5
@@ -211,3 +212,97 @@ if __name__ == "__main__":
     test_reduce_refine_best_zscore_matches_snapshot()
     test_core_refine_template_single_device_runs_in_process()
     test_core_refine_template_multi_device_uses_multiprocess()
+
+
+TEMPLATE_SIZE = 16
+
+
+def _pinned_peak_kwargs(box: int, peak: tuple[int, int]) -> dict:
+    """One particle whose z-score peak is forced to crop index ``peak``.
+
+    A deep dip in ``corr_mean`` at ``peak`` makes it the best z-score whatever the
+    correlation, so the reported offset can be checked against the crop geometry.
+    """
+    torch.manual_seed(0)
+    crop = box - TEMPLATE_SIZE + 1
+    corr_mean = torch.zeros(1, crop, crop)
+    corr_mean[0, peak[0], peak[1]] = -1e6
+    volume = torch.randn(TEMPLATE_SIZE, TEMPLATE_SIZE, TEMPLATE_SIZE)
+    return {
+        "particle_stack_dft": torch.fft.rfftn(torch.randn(1, box, box), dim=(-2, -1)),
+        "template_dft": volume_to_rfft_fourier_slice(volume),
+        "euler_angles": torch.zeros(1, 3),
+        "euler_angle_offsets": torch.zeros(1, 3),
+        "defocus_offsets": torch.zeros(1),
+        "defocus_u": torch.full((1,), 10000.0),
+        "defocus_v": torch.full((1,), 10000.0),
+        "defocus_angle": torch.zeros(1),
+        "pixel_size_offsets": torch.zeros(1),
+        "corr_mean": corr_mean,
+        "corr_std": torch.ones(1, crop, crop),
+        "ctf_kwargs": {
+            "voltage": 300.0,
+            "spherical_aberration": 2.7,
+            "amplitude_contrast_ratio": 0.07,
+            "ctf_B_factor": 0.0,
+            "phase_shift": 0.0,
+            "pixel_size": 1.0,
+            "template_shape": (TEMPLATE_SIZE, TEMPLATE_SIZE),
+            "even_zernikes": None,
+            "odd_zernikes": None,
+        },
+        "projective_filters": torch.ones(1, TEMPLATE_SIZE, TEMPLATE_SIZE // 2 + 1),
+        "device": torch.device("cpu"),
+        "batch_size": 1,
+    }
+
+
+REFINE_BACKENDS = {
+    "fft": {"backend": "fft"},
+    "gemm-window": {"backend": "gemm"},  # FFT-centered +/- 2 pixel window
+    "gemm-full": {"backend": "gemm", "shift_search_radius": None},
+}
+
+
+@pytest.mark.parametrize("differentiable", [False, True])
+@pytest.mark.parametrize("backend", list(REFINE_BACKENDS))
+@pytest.mark.parametrize("box", [20, 21])  # box - template even and odd
+@pytest.mark.parametrize("corner", ["top-right", "bottom-left"])
+def test_refined_offsets_follow_crop_origin(backend, differentiable, box, corner):
+    """Offsets are relative to the input position, which sits at the crop margin.
+
+    Boxes are cropped from ``pos - (box - template) // 2``, so the input position is
+    at that index of the valid region for even and odd boxes alike. With grad mode
+    on, the winning hypothesis is re-scored differentiably (GEMM's
+    ``score_hypotheses``), which must read the odd box at its true width.
+    """
+    last = box - TEMPLATE_SIZE
+    peak = (0, last) if corner == "top-right" else (last, 0)
+    kwargs = {**_pinned_peak_kwargs(box, peak), **REFINE_BACKENDS[backend]}
+    if differentiable:
+        kwargs["particle_stack_dft"] = kwargs["particle_stack_dft"].requires_grad_()
+        with torch.enable_grad():
+            result = core_refine_template(**kwargs)
+        assert result["refined_z_score"].requires_grad
+    else:
+        result = core_refine_template(**kwargs)
+
+    margin = (box - TEMPLATE_SIZE) // 2
+    assert int(result["refined_pos_y"][0]) == peak[0] - margin
+    assert int(result["refined_pos_x"][0]) == peak[1] - margin
+
+
+@pytest.mark.parametrize("box", [20, 21])
+def test_gemm_window_starts_at_the_input_position(box):
+    """Without FFT centering, a zero-radius GEMM window scores the input position.
+
+    That is ``(box - template) // 2`` into the valid crop, i.e. a reported offset of
+    (0, 0), also for odd boxes, whose crop center is one pixel further down-right.
+    """
+    crop = box - TEMPLATE_SIZE + 1
+    kwargs = _pinned_peak_kwargs(box, (crop - 1, crop - 1))  # peak away from the start
+    result = core_refine_template(
+        **kwargs, backend="gemm", shift_search_radius=0, fft_centering=False
+    )
+    assert int(result["refined_pos_y"][0]) == 0
+    assert int(result["refined_pos_x"][0]) == 0

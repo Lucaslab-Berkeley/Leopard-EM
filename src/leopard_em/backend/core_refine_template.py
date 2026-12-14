@@ -15,6 +15,7 @@ import tqdm
 from leopard_em.backend.cross_correlation import (
     do_batched_orientation_cross_correlate,
     do_batched_orientation_cross_correlate_cpu,
+    square_image_shape_from_rfft,
 )
 from leopard_em.backend.distributed import run_device_jobs
 from leopard_em.backend.refine_gemm import (
@@ -255,7 +256,8 @@ def core_refine_template(
     fft_centering : bool, optional
         If True, the ``"gemm"`` window starts at the peak of one FFT correlation at
         the prior orientation, defocus, and pixel size. If False, it starts at the
-        center of the valid crop. Ignored by the ``"fft"`` backend. Default is True.
+        input position, ``(H - h) // 2`` into the valid crop (its center for even
+        boxes). Ignored by the ``"fft"`` backend. Default is True.
     particle_batch_size : int | None, optional
         Number of particles each device moves to the GPU and refines at once, to
         bound GPU memory for large particle stacks (the template is moved once). With
@@ -270,7 +272,9 @@ def core_refine_template(
         ``refined_cross_correlation`` (the correlation at the best hypothesis),
         ``refined_z_score``, ``refined_euler_angles``, ``refined_defocus_offset``,
         ``refined_pixel_size_offset``, ``refined_pos_y``, ``refined_pos_x`` (relative
-        to the crop center), and ``angle_idx`` (index into ``euler_angle_offsets``).
+        to the input position, which sits ``(H - h) // 2`` pixels into the valid
+        crop; odd boxes put the extra row and column below and to the right), and
+        ``angle_idx`` (index into ``euler_angle_offsets``).
 
     Raises
     ------
@@ -292,6 +296,10 @@ def core_refine_template(
     # Convert single device to list for consistent handling
     if isinstance(device, torch.device):
         device = [device]
+
+    # Particle boxes must be square (odd sizes allowed): the RFFT width alone can't
+    # tell an even width from the odd one larger. Raises for non-square images.
+    img_h, img_w = square_image_shape_from_rfft(particle_stack_dft)
 
     inputs = {
         "particle_stack_dft": particle_stack_dft,
@@ -363,13 +371,12 @@ def core_refine_template(
         merged["refined_cross_correlation"] = cross_correlation.cpu()
         merged["refined_z_score"] = z_score.cpu()
 
-    # Offset refined_pos_{x,y} from the valid crop to the crop center
-    _, img_h, img_w = particle_stack_dft.shape
-    img_w = 2 * (img_w - 1)  # account for RFFT
-    # 'template_dft' may be padded, so use the filter shape
+    # Offsets relative to the input position, which sits `margin` pixels into the
+    # valid region (boxes are cropped from `pos - margin`, see ParticleBoxGeometry).
+    # 'template_dft' may be padded, so use the filter shape.
     template_h, template_w = projection_shape_from_filters(projective_filters)
-    merged["refined_pos_y"] = merged["refined_pos_y"] - (img_h - template_h + 1) // 2
-    merged["refined_pos_x"] = merged["refined_pos_x"] - (img_w - template_w + 1) // 2
+    merged["refined_pos_y"] = merged["refined_pos_y"] - (img_h - template_h) // 2
+    merged["refined_pos_x"] = merged["refined_pos_x"] - (img_w - template_w) // 2
 
     for key in _INTERNAL_RESULT_KEYS:
         merged.pop(key)
@@ -971,8 +978,8 @@ def _refine_stack_gemm(
     ``batch_size`` is the number of orientations per GEMM chunk, and
     ``centering_batch_size`` the number of particles per FFT-centering correlation.
     """
-    num_particles, img_h, img_w = refine_stack.particle_stack_dft.shape
-    image_shape = (img_h, 2 * (img_w - 1))
+    num_particles = refine_stack.particle_stack_dft.shape[0]
+    image_shape = square_image_shape_from_rfft(refine_stack.particle_stack_dft)
     template_h, template_w = projection_shape_from_filters(
         refine_stack.projective_filters
     )
@@ -998,7 +1005,13 @@ def _refine_stack_gemm(
             refine_stack, ctf_dev_kwargs, prior_rotations, centering_batch_size
         )
     else:
-        centers = [(crop_shape[0] // 2, crop_shape[1] // 2)] * num_particles
+        # Start at the input position, `(box - template) // 2` into the valid crop
+        # (the crop center for even boxes; one pixel above-left of it for odd ones)
+        start = (
+            (image_shape[0] - template_h) // 2,
+            (image_shape[1] - template_w) // 2,
+        )
+        centers = [start] * num_particles
 
     records = []
     for i in range(num_particles):
@@ -1068,8 +1081,7 @@ def _iter_refine_particle_correlation_batches(
     Only correlations are computed here, z-score normalization must happen externally to
     this function.
     """
-    img_h, img_w = particle_image_dft.shape
-    img_w = 2 * (img_w - 1)
+    img_h, img_w = square_image_shape_from_rfft(particle_image_dft)
     # 'template_dft' may be zero-padded, so take the template size from the filter
     template_h, template_w = projection_shape_from_filters(projective_filter)
     crop_h = img_h - template_h + 1
@@ -1117,6 +1129,7 @@ def _iter_refine_particle_correlation_batches(
                 projective_filters=combined_projective_filter,
                 apply_normalization=apply_projection_normalization,
                 mag_matrix=mag_matrix,
+                image_shape_real=(img_h, img_w),
             )
         else:
             cross_correlation = do_batched_orientation_cross_correlate_cpu(
@@ -1126,6 +1139,7 @@ def _iter_refine_particle_correlation_batches(
                 projective_filters=combined_projective_filter,
                 apply_normalization=apply_projection_normalization,
                 mag_matrix=mag_matrix,
+                image_shape_real=(img_h, img_w),
             )
 
         cross_correlation = cross_correlation[..., :crop_h, :crop_w]
@@ -1341,9 +1355,9 @@ def cross_correlate_particle_stack(
     """
     # Helpful constants for later use
     device = particle_stack_dft.device
-    num_particles, image_h, image_w = particle_stack_dft.shape
-    # account for RFFT ('template_dft' may be padded, so use the filter shape)
-    image_w = 2 * (image_w - 1)
+    num_particles = particle_stack_dft.shape[0]
+    image_h, image_w = square_image_shape_from_rfft(particle_stack_dft)
+    # 'template_dft' may be padded, so use the filter shape
     template_h, template_w = projection_shape_from_filters(projective_filters)
 
     if batch_size == -1:
@@ -1393,7 +1407,9 @@ def cross_correlate_particle_stack(
             projections, dim=(-2, -1), s=(image_h, image_w)
         )
         projections_dft = batch_particles_dft * projections_dft.conj()
-        cross_correlation = torch.fft.irfftn(projections_dft, dim=(-2, -1))
+        cross_correlation = torch.fft.irfftn(
+            projections_dft, dim=(-2, -1), s=(image_h, image_w)
+        )
 
         # Handle the output shape
         cross_correlation = handle_correlation_mode(

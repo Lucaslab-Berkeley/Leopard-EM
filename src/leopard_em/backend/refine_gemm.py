@@ -46,6 +46,7 @@ from typing import NamedTuple
 
 import torch
 
+from leopard_em.backend.cross_correlation import square_image_shape_from_rfft
 from leopard_em.utils.fourier_slice import extract_template_fourier_slices
 
 # Bytes allowed for the per-particle shift operands (``b_raw``) built at once. Windows
@@ -356,9 +357,13 @@ def _window(
         return 0, crop_h - 1, 0, crop_w - 1
     bounds = []
     for c, n in zip(center, crop_shape, strict=False):
-        half = min(radius, (n - 1) // 2)
-        c = min(max(c, half), n - 1 - half)  # shift the window to stay inside the crop
-        bounds += [c - half, c + half]
+        if 2 * radius + 1 >= n:
+            # The window spans this axis. Covers even crops (odd boxes) too, where a
+            # window of half-width (n - 1) // 2 would miss the last row or column.
+            bounds += [0, n - 1]
+            continue
+        c = min(max(c, radius), n - 1 - radius)  # keep the window inside the crop
+        bounds += [c - radius, c + radius]
     return bounds[0], bounds[1], bounds[2], bounds[3]
 
 
@@ -621,7 +626,7 @@ def score_hypotheses(
     filters : torch.Tensor
         One combined projective filter * CTF per particle, shape (N, h, w // 2 + 1).
     particle_images_dft : torch.Tensor
-        RFFT of the particle images, shape (N, H, W // 2 + 1).
+        RFFT of the square particle images, shape (N, H, H // 2 + 1); H may be odd.
     positions : torch.Tensor
         Integer (y, x) positions in the valid crop, shape (N, 2).
     mag_matrix : torch.Tensor | None, optional
@@ -633,10 +638,8 @@ def score_hypotheses(
         Cross-correlation values, shape (N,).
     """
     template_shape = (int(filters.shape[-2]), 2 * (int(filters.shape[-1]) - 1))
-    image_shape = (
-        int(particle_images_dft.shape[-2]),
-        2 * (int(particle_images_dft.shape[-1]) - 1),
-    )
+    # Square boxes, so odd widths are recovered from the height
+    image_shape = square_image_shape_from_rfft(particle_images_dft)
     h, w = template_shape
 
     slices = extract_template_fourier_slices(

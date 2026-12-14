@@ -13,6 +13,7 @@ from leopard_em.backend.cross_correlation import (
     do_batched_orientation_cross_correlate_cpu,
 )
 from leopard_em.backend.refine_gemm import (
+    _window,
     build_filter_operands,
     build_shift_operands,
     gemm_search_particle,
@@ -42,6 +43,7 @@ from leopard_em.utils.fourier_slice import (
 
 SIZE = 16  # template
 BOX = 24  # particle image
+ODD_BOX = 25  # odd particle box (#168)
 CROP = BOX - SIZE + 1
 NUM_ORIENT = 5
 NUM_FILTERS = 6
@@ -67,10 +69,10 @@ def _radial_filters(num: int = NUM_FILTERS, size: int = SIZE) -> torch.Tensor:
     return torch.stack([torch.cos(7 * radius * (i + 1)) ** 2 + 0.1 for i in range(num)])
 
 
-def _problem(pad_factor: float, seed: int = 0) -> dict:
+def _problem(pad_factor: float, seed: int = 0, box: int = BOX) -> dict:
     gen = torch.Generator().manual_seed(seed)
     volume = _smooth_volume(seed=seed)
-    image = torch.randn((BOX, BOX), generator=gen)
+    image = torch.randn((box, box), generator=gen)
     rotations = roma.random_rotmat(NUM_ORIENT, device=None)
     return {
         "template_dft": volume_to_rfft_fourier_slice(volume, pad_factor=pad_factor),
@@ -82,31 +84,35 @@ def _problem(pad_factor: float, seed: int = 0) -> dict:
 
 
 def _fft_engine_cc(problem: dict) -> torch.Tensor:
-    """FFT-engine correlation over the valid crop, shape (O, F, CROP * CROP)."""
+    """FFT-engine correlation over the valid crop, shape (O, F, crop * crop)."""
+    box = problem["image"].shape[-1]
+    crop = box - SIZE + 1
     filters = problem["filters"].reshape(2, 3, SIZE, SIZE // 2 + 1)  # (n_px, n_def)
     cc = do_batched_orientation_cross_correlate_cpu(
         image_dft=problem["image_dft"],
         template_dft=problem["template_dft"],
         rotation_matrices=problem["rotations"],
         projective_filters=filters,
-    )[..., :CROP, :CROP]
+        image_shape_real=(box, box),  # the RFFT width can't tell an odd box
+    )[..., :crop, :crop]
     return cc.permute(2, 0, 1, 3, 4).reshape(NUM_ORIENT, NUM_FILTERS, -1)
 
 
-def _all_shifts() -> torch.Tensor:
-    grid = torch.meshgrid(torch.arange(CROP), torch.arange(CROP), indexing="ij")
+def _all_shifts(crop: int = CROP) -> torch.Tensor:
+    grid = torch.meshgrid(torch.arange(crop), torch.arange(crop), indexing="ij")
     return torch.stack(grid, dim=-1).reshape(-1, 2)
 
 
+@pytest.mark.parametrize("box", [BOX, ODD_BOX])
 @pytest.mark.parametrize("pad_factor", [1.0, 2.0])
-def test_gemm_correlation_matches_fft_engine(pad_factor):
+def test_gemm_correlation_matches_fft_engine(pad_factor, box):
     torch.manual_seed(0)
-    problem = _problem(pad_factor)
+    problem = _problem(pad_factor, box=box)
     reference = _fft_engine_cc(problem)
 
     filter_ops = build_filter_operands(problem["filters"], (SIZE, SIZE))
     shift_ops = build_shift_operands(
-        problem["image"], _all_shifts(), filter_ops, (SIZE, SIZE)
+        problem["image"], _all_shifts(box - SIZE + 1), filter_ops, (SIZE, SIZE)
     )
     x_cat, x_pow = reference_slice_operands(problem["template_dft"], (SIZE, SIZE))(
         problem["rotations"]
@@ -119,16 +125,18 @@ def test_gemm_correlation_matches_fft_engine(pad_factor):
         shift_ops.patch_sums,
         problem["image_dft"][0, 0].real,
         (SIZE, SIZE),
-        (BOX, BOX),
+        (box, box),
     )
 
     torch.testing.assert_close(cc, reference, atol=1e-5 * reference.abs().max(), rtol=0)
 
 
-def test_score_hypotheses_matches_fft_engine():
+@pytest.mark.parametrize("box", [BOX, ODD_BOX])
+def test_score_hypotheses_matches_fft_engine(box):
     torch.manual_seed(1)
-    problem = _problem(2.0)
+    problem = _problem(2.0, box=box)
     reference = _fft_engine_cc(problem)
+    crop = box - SIZE + 1
 
     filter_idx = torch.tensor([0, 1, 2, 5, 3])
     positions = torch.tensor([[0, 0], [8, 8], [3, 7], [5, 0], [1, 2]])
@@ -141,7 +149,7 @@ def test_score_hypotheses_matches_fft_engine():
     )
 
     expected = reference[
-        torch.arange(NUM_ORIENT), filter_idx, positions[:, 0] * CROP + positions[:, 1]
+        torch.arange(NUM_ORIENT), filter_idx, positions[:, 0] * crop + positions[:, 1]
     ]
     torch.testing.assert_close(cc, expected, atol=1e-5 * expected.abs().max(), rtol=0)
 
@@ -202,6 +210,21 @@ def test_gemm_window_recenters_toward_the_peak(target, start):
     best = _search(problem, corr_mean, corr_std, start, radius=1)
 
     assert (best.pos_y, best.pos_x) == target
+
+
+@pytest.mark.parametrize(
+    ("center", "radius", "crop", "expected"),
+    [
+        ((4, 4), 1, (9, 9), (3, 5, 3, 5)),
+        ((0, 8), 1, (9, 9), (0, 2, 6, 8)),  # shifted to stay inside the crop
+        ((4, 4), 4, (9, 9), (0, 8, 0, 8)),  # odd crop: 2r + 1 == n covers it
+        ((3, 3), 3, (6, 6), (0, 5, 0, 5)),  # even crop (odd box) is covered too
+        ((3, 3), 2, (6, 6), (1, 5, 1, 5)),  # 5 of 6: a real window
+        ((3, 0), 2, (6, 10), (1, 5, 0, 4)),
+    ],
+)
+def test_gemm_window_bounds(center, radius, crop, expected):
+    assert _window(center, radius, crop) == expected
 
 
 def test_gemm_zero_radius_searches_only_the_start():
@@ -278,12 +301,12 @@ def test_score_hypotheses_gradient_matches_finite_differences():
 #########################################################
 
 
-def _workspace_kwargs(workspace) -> dict:
+def _workspace_kwargs(workspace, box: int | None = None) -> dict:
     workspace.df["refined_relative_defocus"] = 0.0
     stack = export_particle_stack(
         workspace.df,
         str(workspace.root / "stack.h5"),
-        extracted_box_size=workspace.extracted_box_size,
+        extracted_box_size=(box, box) if box else workspace.extracted_box_size,
         original_template_size=workspace.original_template_size,
     )
     manager = RefineTemplateManager(
@@ -308,8 +331,11 @@ def _workspace_kwargs(workspace) -> dict:
     return kwargs
 
 
-def test_core_refine_template_backends_agree(workspace):
-    kwargs = _workspace_kwargs(workspace)
+@pytest.mark.parametrize("box", [None, 21])  # the workspace's 20 and an odd box
+def test_core_refine_template_backends_agree(workspace, box):
+    kwargs = _workspace_kwargs(workspace, box)
+    if box is not None:
+        assert kwargs["particle_stack_dft"].shape[-2:] == (box, box // 2 + 1)
     crop = kwargs["corr_mean"].shape[-1]
     assert crop > 3  # so a radius-1 window is smaller than the crop
 

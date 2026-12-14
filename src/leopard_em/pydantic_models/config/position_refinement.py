@@ -27,8 +27,9 @@ class PositionRefinementConfig(BaseModel2DTM):
         starting position.
     fft_centering : bool
         If True (default), the window starts at the peak of one FFT correlation at the
-        prior orientation, defocus, and pixel size. If False, it starts at the center
-        of the valid crop (the particle position from the input).
+        prior orientation, defocus, and pixel size. If False, it starts at the particle
+        position from the input, ``(box - template) // 2`` into the valid crop (its
+        center for even boxes).
     """
 
     shift_search_radius: Annotated[int, Field(ge=0)] | None = 2
