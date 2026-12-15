@@ -17,3 +17,15 @@ def test_spatial_psf_kernel_must_be_odd():
 def test_spatial_psf_construct_valid():
     p = SpatialPsfConfig(kernel_size=129, grid_nx=8, grid_ny=8)
     assert p.kernel_size == 129 and p.grid_nx == 8 and p.grid_ny == 8
+
+
+def test_spatial_psf_fft_default_needs_no_kernel():
+    p = SpatialPsfConfig(grid_nx=8, grid_ny=8)
+    assert p.method == "fft" and p.kernel_size is None
+
+
+def test_spatial_psf_realspace_needs_kernel():
+    with pytest.raises(ValidationError, match="kernel_size"):
+        SpatialPsfConfig(method="realspace", grid_nx=4, grid_ny=4)
+    p = SpatialPsfConfig(method="realspace", kernel_size=129, grid_nx=4, grid_ny=4)
+    assert p.kernel_size == 129

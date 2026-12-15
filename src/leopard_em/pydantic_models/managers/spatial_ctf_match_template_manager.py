@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -28,6 +29,11 @@ from leopard_em.utils.spatial_ctf_fields import (
     defocus_linear_increment_vertex_grid,
     phase_quadratic_vertex_grid,
 )
+from leopard_em.utils.spatial_ctf_fourier import (
+    apply_spatial_ctf_grid_fft,
+    linear_blend_attenuation,
+    max_linear_blend_spacing,
+)
 from leopard_em.utils.spatial_ctf_realspace import (
     _ctf_rfft_single,
     apply_spatial_psf_grid,
@@ -45,10 +51,36 @@ class SpatialCtfMatchTemplateManager(MatchTemplateManager):
     ``ctf_premultiplied=True`` and a single Fourier defocus plane (0 Å offset).
     ``relative_defocus`` maps store the winning spatial defocus offset (Å) per pixel.
 
-    Every plane uses a vertex PSF grid (truncated kernel, not sum-normalized,
-    circular convolution), including uniform fields. Image DFTs are scaled by
+    Every plane applies the CTF on the image side from a vertex grid, including uniform
+    fields: by default (``spatial_psf.method: fft``) as a per-pixel blend of whole-image
+    CTF-filtered copies, exact; with ``method: realspace`` by circular convolution with
+    truncated PSF kernels (not sum-normalized). Image DFTs are scaled by
     ``||T W|| / ||T CTF(d_mean+d_k) W||`` so raw MIP is in Fourier-2DTM units.
     """
+
+    # warn when the bilinear vertex blend keeps less than this of the Nyquist transfer
+    BLEND_ATTENUATION_WARN: ClassVar[float] = 0.9
+
+    def _check_vertex_spacing(self, increment: torch.Tensor) -> None:
+        """Warn if neighbouring vertices are too far apart in defocus for the blend."""
+        inc = increment.detach().to("cpu", torch.float64)
+        dx = float((inc[1:, :] - inc[:-1, :]).abs().max()) if inc.shape[0] > 1 else 0.0
+        dy = float((inc[:, 1:] - inc[:, :-1]).abs().max()) if inc.shape[1] > 1 else 0.0
+        og = self.optics_group
+        att = linear_blend_attenuation(dx, dy, og.voltage, og.pixel_size)
+        if att < self.BLEND_ATTENUATION_WARN:
+            limit = max_linear_blend_spacing(
+                og.voltage, og.pixel_size, self.BLEND_ATTENUATION_WARN
+            )
+            warnings.warn(
+                f"Spatial CTF vertex grid is coarse for this defocus gradient: "
+                f"neighbouring vertices differ by {dx:.0f} A (x) / {dy:.0f} A (y) in "
+                f"defocus, so between them the blend keeps {att:.2f} of the CTF "
+                f"transfer at Nyquist. Keep each spacing below about {limit:.0f} A "
+                f"(raise grid_nx / grid_ny; with method 'fft' a vertex costs one "
+                f"inverse FFT).",
+                stacklevel=2,
+            )
 
     model_config: ClassVar = ConfigDict(arbitrary_types_allowed=True)
 
@@ -107,9 +139,9 @@ class SpatialCtfMatchTemplateManager(MatchTemplateManager):
         :meth:`_precompute_spatial_vertex_grids` so vertex geometry is not
         recomputed each iteration.
 
-        Always uses the vertex PSF grid (circular convolution of truncated
-        kernels). A full-image Fourier CTF multiply is available as
-        :func:`apply_circular_ctf_multiply` for tests, not the production path.
+        Uses the vertex grid with ``spatial_psf.method``: ``fft`` (default) blends
+        whole-image CTF-filtered copies per pixel (exact); ``realspace`` convolves
+        with truncated PSF kernels.
         """
         img = load_mrc_image(self.micrograph_path).to(
             device=device, dtype=torch.float32
@@ -117,9 +149,11 @@ class SpatialCtfMatchTemplateManager(MatchTemplateManager):
         h, w = img.shape
         nx, ny = self.spatial_psf.grid_nx, self.spatial_psf.grid_ny
         ksz = self.spatial_psf.kernel_size
+        use_fft = self.spatial_psf.method == "fft"
         image_shape = (h, w)
         d_mean = self._mean_defocus_angstrom()
         sm = self.spatial_model
+        optics = self.optics_group
 
         if isinstance(sm, LinearDefocusSpatialConfig):
             if defocus_vertex_increment_grid is None:
@@ -133,6 +167,16 @@ class SpatialCtfMatchTemplateManager(MatchTemplateManager):
             else:
                 inc = defocus_vertex_increment_grid.to(device=device)
             vertex_d = d_mean + d_k + inc
+            self._check_vertex_spacing(inc)
+            if use_fft:
+                return apply_spatial_ctf_grid_fft(
+                    img,
+                    vertex_d,
+                    lambda value: _ctf_rfft_single(
+                        optics, value, optics.phase_shift, image_shape, device
+                    ),
+                    blend="bilinear",
+                )
             kg = build_psf_kernel_grid_defocus(
                 self.optics_group,
                 vertex_d,
@@ -167,6 +211,15 @@ class SpatialCtfMatchTemplateManager(MatchTemplateManager):
                 )
             else:
                 phi_v = phase_vertex_grid.to(device=device)
+            if use_fft:
+                return apply_spatial_ctf_grid_fft(
+                    img,
+                    phi_v,
+                    lambda value: _ctf_rfft_single(
+                        optics, d_mean + d_k, value, image_shape, device
+                    ),
+                    blend="biquadratic",
+                )
             kg = build_psf_kernel_grid_phase(
                 self.optics_group,
                 d_mean + d_k,

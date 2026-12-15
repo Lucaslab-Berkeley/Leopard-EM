@@ -4,8 +4,9 @@
 # An example YAML configuration to modify.
 # Call `SpatialCtfMatchTemplateManager.from_yaml(path)` to load this configuration.
 #
-# Per defocus-search plane: convolve the micrograph with a spatially varying PSF
-# (vertex grid, truncated kernel, circular convolution, not sum-normalized),
+# Per defocus-search plane: apply a spatially varying CTF to the micrograph from a
+# vertex grid (method fft: whole-image CTF-filtered copies blended per pixel, exact;
+# method realspace: truncated PSF kernels, circular convolution, not sum-normalized),
 # then 2DTM with template CTF off. Whitening is built from the raw micrograph.
 # Image DFTs are scaled so raw MIP matches Fourier-2DTM units.
 # Uniform fields (grad_mag_angstrom: 0) still use the PSF grid.
@@ -83,12 +84,19 @@ spatial_model:
 #   phase_k: 0.0
 #   phase_alpha_deg: 0.0
 
-# PSF bank: odd kernel on an nx×ny vertex grid. Kernel is a truncated irfft(CTF)
-# (not sum-normalized). Convolution is circular.
+# Vertex grid for the spatial CTF (nx x ny vertices; circular boundary).
+# method fft (default): one inverse FFT per distinct vertex CTF, no truncation.
+# method realspace: per-pixel convolution with kernel_size crops of irfft(CTF); a
+#   kernel of radius R keeps only detail coarser than ~ lambda * defocus / R
+#   (kernel 129 at 1.307 A and 4.5 um: ~10 A), so it needs kernel_size.
+# Keep neighbouring vertices within ~100 A of defocus at 1.3 A pixels (the blend of
+# two CTFs delta apart is the CTF times cos(pi lambda delta k^2 / 2)); the manager
+# warns when the grid is coarser than that.
 spatial_psf:
-  kernel_size: 129   # odd, >= 101
+  method: fft
   grid_nx: 8
   grid_ny: 8
+  # kernel_size: 129   # odd, >= 101; method realspace only
 
 # Optional: only used by `pre-multiply_ctf.py` / `run_premultiply_only()`.
 # premultiplied_output_dir: /some/path/to/premultiply_stack
