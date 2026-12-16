@@ -1,5 +1,6 @@
 """Pydantic model for running the refine template program."""
 
+import math
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -9,6 +10,7 @@ from pydantic import ConfigDict, Field
 from torch_motion_correction.deformation_field import DeformationField
 
 from leopard_em.backend.core_refine_template import (
+    calibrate_noise_spectra,
     core_refine_template,
     estimate_noise_spectra,
     null_orientation_euler_angles,
@@ -53,6 +55,13 @@ from leopard_em.utils.data_io import (
     read_particle_shifts_from_csv,
 )
 from leopard_em.utils.fourier_slice import projection_shape_from_filters
+
+# Level calibration of the noise-weighted norm (RefineTemplateManager.noise_spectra):
+# orientations scored per particle, enough for about this many hypotheses per stack
+# (the level's relative error is then ~sqrt(2 / hypotheses), ~0.3 % in z^2)
+NOISE_CALIBRATION_HYPOTHESES = 65536
+MIN_NOISE_CALIBRATION_ORIENTATIONS = 256
+MAX_NOISE_CALIBRATION_ORIENTATIONS = 4096
 
 
 class RefineTemplateManager(BaseModel2DTM):
@@ -101,15 +110,14 @@ class RefineTemplateManager(BaseModel2DTM):
         error, ~1.02-1.05 too wide. ``"noise_weighted"`` divides by
         ``sqrt(sum_k W_k |P_k|^2 S_k / (h w))``, with ``S`` the whitened particle
         images' noise power spectrum on the template grid, pooled per micrograph
-        (:func:`~leopard_em.backend.core_refine_template.estimate_noise_spectra`),
-        each box's periodogram divided by the square of the correlation statistics'
-        standard deviation around it (the mean of ``corr_std`` over its valid crop):
-        the correlation is unit-variance on noise where that deviation is 1, so the
-        refined z is unit-variance on noise. Use it when the particle stack's
-        correlation statistics are on that scale (``corr_std`` ~ 1 on noise, e.g. a
-        search that normalizes by its own noise curves and exports its maps relative
-        to their median); a search with ``"euclidean"`` correlations has the
-        sum-of-squares factor in its statistics already.
+        (:func:`~leopard_em.backend.core_refine_template.estimate_noise_spectra`).
+        ``S``'s shape makes every hypothesis's noise variance the same; its level is
+        set so that the correlation's variance over random orientations at each
+        particle's pixel equals ``corr_std^2`` there
+        (:func:`~leopard_em.backend.core_refine_template.calibrate_noise_spectra`),
+        which makes the refined z unit-variance on noise for any template size. The
+        statistics must be the mean and standard deviation over the search's
+        orientations at each pixel, as a 2DTM search computes them.
     template_volume : ExcludedTensor
         The template volume tensor (excluded from serialization).
     movie_config : MovieConfig
@@ -493,7 +501,7 @@ class RefineTemplateManager(BaseModel2DTM):
             "fft_centering": self.position_refinement_config.fft_centering,
             "particle_batch_size": particle_batch_size,
         }
-        if not self.apply_global_filtering and self.local_statistics_orientations > 0:
+        if self._uses_local_statistics():
             # per-particle filters: the search's statistics do not match (see the
             # local_statistics_orientations attribute)
             refine_options["null_euler_angles"] = null_orientation_euler_angles(
@@ -514,19 +522,30 @@ class RefineTemplateManager(BaseModel2DTM):
     def noise_spectra(self, backend_kwargs: dict) -> torch.Tensor:
         """Noise power spectra of the backend's particle images, one per micrograph.
 
-        See
-        :func:`~leopard_em.backend.core_refine_template.estimate_noise_spectra`. The
+        The shape comes from
+        :func:`~leopard_em.backend.core_refine_template.estimate_noise_spectra`: the
         particles are pooled by ``micrograph_path`` when the particle stack has one
-        row per backend particle, else all together. Each periodogram is weighted by
-        ``1 / sigma^2``, ``sigma`` the mean of the particle's ``corr_std`` over its
-        valid crop (padded values left out; a particle with none is left out of the
+        row per backend particle, else all together, each periodogram weighted by
+        ``1 / sigma^2`` (``sigma`` the mean of the particle's ``corr_std`` over its
+        valid crop; padded values left out, a particle with none left out of the
         pool).
+
+        The level is then set by
+        :func:`~leopard_em.backend.core_refine_template.calibrate_noise_spectra`
+        when the z-score uses the particle stack's statistics: each micrograph's
+        spectra are scaled so the correlation's variance over
+        ``NOISE_CALIBRATION_HYPOTHESES / N`` (at least
+        ``MIN_NOISE_CALIBRATION_ORIENTATIONS``) uniform random orientations, at the
+        centre of each valid crop, equals ``corr_std^2`` there. With per-particle
+        statistics (``local_statistics_orientations``) the z-score does not depend on
+        the level, and it is left as estimated.
 
         Parameters
         ----------
         backend_kwargs : dict
-            The backend keyword arguments (``particle_stack_dft`` and
-            ``projective_filters``).
+            The backend keyword arguments (``particle_stack_dft``,
+            ``projective_filters``, ``corr_std``, ``template_dft``, the defocus
+            arrays, ``ctf_kwargs``, ``mag_matrix`` and ``device``).
 
         Returns
         -------
@@ -553,12 +572,46 @@ class RefineTemplateManager(BaseModel2DTM):
                 min=1
             )
             weights = torch.where(count > 0, 1.0 / mean.square(), 0.0)
-            return estimate_noise_spectra(
+            spectra = estimate_noise_spectra(
                 particle_stack_dft,
                 template_shape,
                 groups,
                 weights=weights.to(particle_stack_dft.device),
             )
+            if self._uses_local_statistics():
+                return spectra
+            centre = std[:, std.shape[-2] // 2, std.shape[-1] // 2]
+            centre_valid = valid[:, std.shape[-2] // 2, std.shape[-1] // 2]
+            usable = max(1, int(centre_valid.sum()))
+            num_orient = min(
+                MAX_NOISE_CALIBRATION_ORIENTATIONS,
+                max(
+                    MIN_NOISE_CALIBRATION_ORIENTATIONS,
+                    math.ceil(NOISE_CALIBRATION_HYPOTHESES / usable),
+                ),
+            )
+            devices = backend_kwargs.get("device") or [particle_stack_dft.device]
+            return calibrate_noise_spectra(
+                spectra,
+                particle_stack_dft,
+                backend_kwargs["template_dft"].detach(),
+                filters.detach(),
+                backend_kwargs["defocus_u"],
+                backend_kwargs["defocus_v"],
+                backend_kwargs["defocus_angle"],
+                backend_kwargs["ctf_kwargs"],
+                torch.where(centre_valid, centre, torch.nan),
+                null_orientation_euler_angles(num_orient),
+                groups=groups,
+                mag_matrix=backend_kwargs.get("mag_matrix"),
+                device=devices[0],
+            )
+
+    def _uses_local_statistics(self) -> bool:
+        """Whether the backend replaces the stack's statistics by per-particle ones."""
+        return (
+            not self.apply_global_filtering and self.local_statistics_orientations > 0
+        )
 
     # pylint: disable=too-many-locals
     def refine_result_to_dataframe(

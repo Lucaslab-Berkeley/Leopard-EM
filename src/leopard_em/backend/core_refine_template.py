@@ -4,6 +4,7 @@
 # pylint: disable=E1102,too-many-lines,duplicate-code
 
 import math
+import warnings
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal, NamedTuple, cast
@@ -20,9 +21,12 @@ from leopard_em.backend.cross_correlation import (
 from leopard_em.backend.distributed import run_device_jobs
 from leopard_em.backend.refine_gemm import (
     SliceOperandFn,
+    cut_patches,
+    edge_mask_rfft,
     gemm_search_particle,
     prepare_slices_for_scoring,
     reference_slice_operands,
+    rfft_hermitian_weights,
     score_hypotheses,
     slices_to_operands,
 )
@@ -1333,8 +1337,12 @@ def estimate_noise_spectra(
     :func:`~leopard_em.backend.utils.normalize_template_projection` assumes (pixel
     variance :math:`1 / (H W)`, a unit-variance correlation) gives ``1``.
 
-    With these spectra, :func:`core_refine_template`'s ``noise_spectra`` makes each
-    correlation unit-variance on noise. The spectrum is the image's own, not a radial
+    With these spectra, :func:`core_refine_template`'s ``noise_spectra`` gives every
+    hypothesis the same noise variance. To make that variance match a z-score's
+    statistics, set the level with :func:`calibrate_noise_spectra`: ``weights`` of
+    ``1 / sigma^2`` get it close but not exact, because the statistics'
+    :math:`\sigma` is a spread about the per-pixel mean over orientations. The
+    spectrum is the image's own, not a radial
     average: residual Thon rings that line up with the template's CTF matter. It is
     not smoothed either, because the rings at high defocus are a few bins apart. The
     periodograms are pooled per group, never per particle, so one box's own noise does
@@ -1359,10 +1367,10 @@ def estimate_noise_spectra(
         pooling; particles with a weight of 0 are left out of their group's mean (a
         group with none left keeps its unweighted mean). With ``1 / sigma^2``, for
         ``sigma`` the correlation statistics' standard deviation around each
-        particle, every box is put on the statistics' reference noise level: the
-        correlation is then unit-variance where ``sigma = 1``, so ``z`` has unit
-        variance wherever the statistics follow the local noise, however the
-        particles are spread over the micrograph. Default None (plain mean).
+        particle, every box counts in proportion to its own noise level, so boxes
+        in noisier regions do not dominate the spectrum's shape, and the level is
+        near the statistics' (see :func:`calibrate_noise_spectra` for the exact
+        level). Default None (plain mean).
 
     Returns
     -------
@@ -1415,6 +1423,347 @@ def estimate_noise_spectra(
         plain / counts[:, None, None],
     ).to(torch.float32)
     return pooled[inverse]
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+def calibrate_noise_spectra(
+    noise_spectra: torch.Tensor,
+    particle_stack_dft: torch.Tensor,
+    template_dft: torch.Tensor,
+    projective_filters: torch.Tensor,
+    defocus_u: torch.Tensor,
+    defocus_v: torch.Tensor,
+    defocus_angle: torch.Tensor,
+    ctf_kwargs: dict,
+    reference_std: torch.Tensor,
+    null_euler_angles: torch.Tensor,
+    groups: torch.Tensor | None = None,
+    mag_matrix: torch.Tensor | None = None,
+    batch_size: int = 64,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    r"""Rescale noise spectra so the correlation's spread over orientations matches.
+
+    The z-score is :math:`(c - \mu) / \sigma`, with :math:`\mu` and :math:`\sigma` the
+    mean and standard deviation over the search's orientations at the particle's
+    pixel. For a correlation :math:`c` with noise variance :math:`V`, :math:`\sigma^2`
+    is not :math:`V` but :math:`V (1 - f)`, plus the pixel's own sampling error. Here
+    :math:`f` is the fraction of each projection's noise variance that lies along the
+    orientation-averaged projection, which the mean takes away. The noise-weighted
+    projection norm's level must therefore be set against :math:`\sigma` measured the
+    same way as the search measured it, not against :math:`\sigma^2` as a variance.
+
+    :math:`f` is largest for small, compact templates: their orientation average keeps
+    much of their low-resolution power. It is a few percent for a ~100 A protein and
+    under 1 % for a ribosomal subunit. With the spectrum's level read off the
+    statistics directly (periodogram over :math:`\sigma^2`), the refined z of a small
+    template comes out about :math:`\sqrt{1 - f}` narrow on noise. On top of that,
+    the patch periodogram does not see the pixel's own sampling error in
+    :math:`\sigma`, and that error is what the search's peaks favour.
+
+    This function scores every particle at the centre of its valid crop under the
+    refine's own projection, filters and normalization, at each of the
+    ``null_euler_angles``, and multiplies each group's spectra by the factor
+    :math:`r_g` at which
+
+    .. math:: \sum_{i \in g} \hat\sigma_i^2(r_g) = \sum_{i \in g} \sigma_i^2,
+
+    with :math:`\hat\sigma_i^2(r)` the sample variance over those orientations
+    under the spectra times :math:`r` and :math:`\sigma_i` the statistics' standard
+    deviation at the same pixel (``reference_std``). The correlation scales as
+    :math:`r^{-1/2}` apart from the projection's small edge-mean and padding terms,
+    so :math:`r_g` is close to :math:`\sum \hat\sigma_i^2(1) / \sum \sigma_i^2`;
+    it is solved for exactly (a few Newton steps, no re-scoring). The search's
+    :math:`\sigma_i` and :math:`\hat\sigma_i` are spreads of the same correlation at
+    the same pixel, over the same noise, so their ratio is the ratio of the two
+    correlation scales; for each particle it scatters only by the sampling error of
+    the ``null_euler_angles``. After rescaling, the correlation's spread over
+    orientations equals the statistics' and the refined z is unit-variance on noise,
+    whatever the template's size and however the particles were selected. The
+    spectra's shape, which sets each hypothesis's norm relative to the others, is
+    unchanged.
+
+    The ``null_euler_angles`` should sample what the search sampled: uniform over
+    SO(3) for a search over all orientations (also for a symmetric template searched
+    over its asymmetric unit).
+
+    Parameters
+    ----------
+    noise_spectra : torch.Tensor
+        Spectra to rescale, shape ``(N, h, w // 2 + 1)``
+        (:func:`estimate_noise_spectra`).
+    particle_stack_dft : torch.Tensor
+        Filtered particle images, RFFT of square ``(H, H)`` boxes, shape
+        ``(N, H, H // 2 + 1)``.
+    template_dft : torch.Tensor
+        Template volume prepared by ``volume_to_rfft_fourier_slice`` (may be padded).
+    projective_filters : torch.Tensor
+        Each particle's projective filter (no CTF), shape ``(N, h, w // 2 + 1)``.
+    defocus_u, defocus_v, defocus_angle : torch.Tensor
+        Each particle's defocus and astigmatism angle, shape ``(N,)``.
+    ctf_kwargs : dict
+        Keyword arguments of the CTF calculation (as for
+        :func:`core_refine_template`).
+    reference_std : torch.Tensor
+        The statistics' standard deviation at the centre pixel of each particle's
+        valid crop (index ``(crop_h // 2, crop_w // 2)``), shape ``(N,)``. Particles
+        with a non-finite or non-positive value are left out.
+    null_euler_angles : torch.Tensor
+        Orientations to score, ``(K, 3)`` Euler angles in degrees, ``K >= 2``
+        (e.g. :func:`null_orientation_euler_angles`).
+    groups : torch.Tensor | None, optional
+        Integer group label of each particle, shape ``(N,)``; one factor per group.
+        None uses one factor for all. Default None.
+    mag_matrix : torch.Tensor | None, optional
+        Anisotropic magnification matrix of shape (2, 2). Default None.
+    batch_size : int, optional
+        Particles (and orientations) scored at once. Default 64.
+    device : torch.device | str | None, optional
+        Device to score on; inputs are moved there a batch at a time. Default None
+        (``particle_stack_dft``'s device).
+
+    Returns
+    -------
+    torch.Tensor
+        The rescaled spectra, shape ``(N, h, w // 2 + 1)``, float32, on
+        ``noise_spectra``'s device. A group with no usable particle is unchanged.
+    """
+    device = torch.device(device) if device is not None else particle_stack_dft.device
+    template_dft = template_dft.to(device)
+    mag_matrix = None if mag_matrix is None else mag_matrix.to(device)
+    num = particle_stack_dft.shape[0]
+    num_orient = int(null_euler_angles.shape[0])
+    if num_orient < 2:
+        raise ValueError("null_euler_angles must hold at least two orientations")
+    expected = (num, *projective_filters.shape[-2:])
+    if tuple(noise_spectra.shape) != expected:
+        raise ValueError(
+            f"noise_spectra must have shape {expected}, got "
+            f"{tuple(noise_spectra.shape)}"
+        )
+    reference_std = torch.as_tensor(reference_std).to(device, torch.float64)
+    if reference_std.shape != (num,):
+        raise ValueError(f"reference_std must have shape ({num},)")
+    if groups is None:
+        groups = torch.zeros(num, dtype=torch.long, device=device)
+    groups = torch.as_tensor(groups, device=device).long()
+    if groups.shape != (num,):
+        raise ValueError(f"groups must have shape ({num},), got {tuple(groups.shape)}")
+    labels, inverse = torch.unique(groups, return_inverse=True)
+
+    template_shape = projection_shape_from_filters(projective_filters)
+    h, w = template_shape
+    image_shape = square_image_shape_from_rfft(particle_stack_dft)
+    # the valid crop's centre pixel, (crop_h // 2, crop_w // 2)
+    position = torch.tensor(
+        [[(image_shape[0] - h + 1) // 2, (image_shape[1] - w + 1) // 2]],
+        device=device,
+    )
+    rotations = roma.euler_to_rotmat(
+        EULER_ANGLE_FMT, null_euler_angles.to(device), degrees=True
+    ).to(torch.float32)
+    ctf_kwargs = move_ctf_kwargs_tensors_to_device(ctf_kwargs, device)
+    step = max(1, batch_size)
+
+    # cc = sqrt(H W) q / sqrt(r p + e) at a spectrum level r: normalize_gemm_correlation
+    # with the power p scaled by r (the edge-mean and padding terms e are not)
+    numer = torch.zeros((num_orient, num), dtype=torch.float64)
+    power = torch.zeros_like(numer)
+    extra = torch.zeros_like(numer)
+    with torch.no_grad():
+        for start in range(0, num, step):
+            stop = min(start + step, num)
+            columns, patch_sum, image_sum = _calibration_operands(
+                range(start, stop),
+                particle_stack_dft,
+                projective_filters,
+                noise_spectra,
+                (defocus_u, defocus_v, defocus_angle),
+                ctf_kwargs,
+                (template_shape, image_shape, position),
+                device,
+            )
+            for o_start in range(0, num_orient, step):
+                o_stop = min(o_start + step, num_orient)
+                slices = prepare_slices_for_scoring(
+                    extract_template_fourier_slices(
+                        template_dft=template_dft,
+                        rotation_matrices=rotations[o_start:o_stop],
+                        projection_shape=template_shape,
+                        mag_matrix=mag_matrix,
+                    )
+                ).flatten(-2)
+                real, imag = slices.real, slices.imag
+                raw = real @ columns[0] + imag @ columns[1]  # (orientations, n)
+                edge_sum = real @ columns[2] + imag @ columns[3]
+                parts = _gemm_correlation_parts(
+                    raw,
+                    edge_sum,
+                    (real.square() + imag.square()) @ columns[4],
+                    patch_sum,
+                    image_sum,
+                    template_shape,
+                    image_shape,
+                )
+                for out, part in zip((numer, power, extra), parts, strict=True):
+                    out[o_start:o_stop, start:stop] = part.to("cpu", torch.float64)
+
+    reference_std = reference_std.to("cpu")
+    usable = torch.isfinite(reference_std) & (reference_std > 0)
+    usable &= torch.isfinite(numer).all(0) & (power > 0).all(0)
+    inverse = inverse.to("cpu")
+    factor = torch.ones(len(labels), dtype=torch.float64)
+    for g in range(len(labels)):
+        members = usable & (inverse == g)
+        if bool(members.any()):
+            factor[g] = _solve_spectrum_level(
+                numer[:, members],
+                power[:, members],
+                extra[:, members],
+                float(reference_std[members].square().sum()),
+                image_shape,
+            )
+    scale = factor[inverse].to(noise_spectra.device, torch.float32)
+    return noise_spectra * scale[:, None, None]
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+def _calibration_operands(
+    indices: range,
+    particle_stack_dft: torch.Tensor,
+    projective_filters: torch.Tensor,
+    noise_spectra: torch.Tensor,
+    defocus: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ctf_kwargs: dict,
+    geometry: tuple[tuple[int, int], tuple[int, int], torch.Tensor],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """GEMM columns of :func:`calibrate_noise_spectra` for some particles.
+
+    Returns ``(5, h * (w // 2 + 1), n)`` columns (patch real / imaginary, edge real /
+    imaginary and noise-weighted power weights, each times ``W F / (h w)``), the
+    patches' sums ``(n, 1)`` and the images' sums ``(n,)``.
+    """
+    template_shape, image_shape, position = geometry
+    h, w = template_shape
+    weights = (rfft_hermitian_weights(template_shape, device) / (h * w)).flatten()
+    edge = edge_mask_rfft(template_shape, device).flatten()
+    operands, patch_sums, image_sums = [], [], []
+    for n in indices:
+        ctf = calculate_ctf_filter_stack_full_args(
+            defocus_u=defocus[0][n],
+            defocus_v=defocus[1][n],
+            astigmatism_angle=defocus[2][n],
+            defocus_offsets=torch.zeros(1, device=device),
+            pixel_size_offsets=torch.zeros(1, device=device),
+            **ctf_kwargs,
+        )[0, 0]
+        filt = (projective_filters[n].to(device) * ctf).flatten()
+        image_dft = particle_stack_dft[n].to(device)
+        image = torch.fft.irfftn(image_dft, s=image_shape, dim=(-2, -1))
+        patch = cut_patches(image, position, template_shape)[0]
+        patch_dft = torch.fft.rfftn(
+            torch.fft.fftshift(patch, dim=(-2, -1)), dim=(-2, -1)
+        ).flatten()
+        weighted = weights * filt
+        operands.append(
+            torch.stack(
+                [
+                    weighted * patch_dft.real,
+                    weighted * patch_dft.imag,
+                    weighted * edge.real,
+                    weighted * edge.imag,
+                    weighted * filt * noise_spectra[n].to(device).flatten(),
+                ]
+            )
+        )
+        patch_sums.append(patch.sum())
+        image_sums.append(image_dft[0, 0].real)
+    return (
+        torch.stack(operands, dim=-1),
+        torch.stack(patch_sums)[:, None],
+        torch.stack(image_sums),
+    )
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments
+def _gemm_correlation_parts(
+    raw: torch.Tensor,
+    edge: torch.Tensor,
+    power: torch.Tensor,
+    patch_sums: torch.Tensor,
+    image_sum: torch.Tensor,
+    template_shape: tuple[int, int],
+    image_shape: tuple[int, int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`normalize_gemm_correlation` split as ``sqrt(H W) q / sqrt(p + e)``.
+
+    ``raw``, ``edge`` and ``power`` have shape ``(..., n)`` (one position per
+    particle), ``patch_sums`` ``(n, 1)`` and ``image_sum`` ``(n,)``. Returns ``q``,
+    ``p`` (the projection's power) and ``e`` (the edge-mean and padding terms), each of
+    shape ``(..., n)``, so that a spectrum scaled by ``r`` gives
+    ``sqrt(H W) q / sqrt(r p + e)``.
+    """
+    h, w = template_shape
+    big_h, big_w = image_shape
+    hw, big_hw = h * w, big_h * big_w
+    rel = hw / big_hw
+    mean = -edge * rel * rel
+    extra = hw * (edge + mean) ** 2 + (big_h - h) * (big_w - w) * mean**2
+    numer = raw - edge * patch_sums[:, 0] + hw * edge * image_sum / big_hw
+    return numer, power, extra
+
+
+def _solve_spectrum_level(
+    numer: torch.Tensor,
+    power: torch.Tensor,
+    extra: torch.Tensor,
+    reference: float,
+    image_shape: tuple[int, int],
+    iterations: int = 50,
+) -> float:
+    """Level ``r`` at which the summed variance over orientations equals ``reference``.
+
+    ``numer``, ``power`` and ``extra`` have shape ``(orientations, particles)``; each
+    correlation is ``sqrt(H W) numer / sqrt(r power + extra)``. The summed (over
+    particles) sample variance over orientations falls monotonically with ``r``, as
+    ``1 / r`` when ``extra`` is 0; Newton steps on ``log r``. If ``extra`` caps the
+    variance below ``reference`` (the edge-mean terms of a projection that does not
+    fit its box), the plain ratio at ``r = 1`` is returned with a warning.
+    """
+    root_hw = math.sqrt(image_shape[0] * image_shape[1])
+    dof = numer.shape[0] - 1
+
+    def spread_and_slope(log_r: float) -> tuple[float, float]:
+        r = math.exp(log_r)
+        denom = r * power + extra
+        cc = root_hw * numer / denom.sqrt()
+        dcc = -0.5 * cc * (r * power) / denom  # d cc / d log r
+        centred = cc - cc.mean(dim=0)
+        return (
+            float(centred.square().sum()) / dof,
+            2.0 * float((centred * dcc).sum()) / dof,
+        )
+
+    plain = spread_and_slope(0.0)[0] / reference
+    if bool((extra > 0).all()):
+        cap = root_hw * numer / extra.sqrt()  # r -> 0
+        if float((cap - cap.mean(dim=0)).square().sum()) / dof <= reference:
+            warnings.warn(
+                "calibrate_noise_spectra: the projection's edge-mean terms cap the "
+                "correlation's spread below the statistics'; using the plain ratio",
+                UserWarning,
+                stacklevel=3,
+            )
+            return plain
+    log_r = math.log(plain)  # exact when extra is 0
+    for _ in range(iterations):
+        spread, slope = spread_and_slope(log_r)
+        error = math.log(spread / reference)
+        if abs(error) < 1e-12 or slope >= 0.0:
+            break
+        log_r -= max(-10.0, min(10.0, error * spread / slope))
+    return math.exp(log_r)
 
 
 def null_orientation_euler_angles(num: int, seed: int = 0) -> torch.Tensor:

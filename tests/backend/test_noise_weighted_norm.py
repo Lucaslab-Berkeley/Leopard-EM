@@ -10,11 +10,13 @@ import importlib.util
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
 import pytest
 import roma
 import torch
 
 from leopard_em.backend.core_refine_template import (
+    calibrate_noise_spectra,
     core_refine_template,
     cross_correlate_particle_stack,
     estimate_noise_spectra,
@@ -29,8 +31,10 @@ from leopard_em.backend.refine_gemm import (
     build_shift_operands,
     normalize_gemm_correlation,
     reference_slice_operands,
+    score_hypotheses,
 )
-from leopard_em.backend.utils import noise_weighted_power
+from leopard_em.backend.utils import EULER_ANGLE_FMT, noise_weighted_power
+from leopard_em.utils.ctf_utils import calculate_ctf_filter_stack_full_args
 from leopard_em.utils.fourier_slice import volume_to_rfft_fourier_slice
 
 
@@ -367,17 +371,236 @@ def test_manager_passes_noise_spectra(workspace, normalization):
         return
     num, h, wr = kwargs["projective_filters"].shape
     assert spectra.shape == (num, h, wr)
-    # doubling the statistics' sigma quarters the reference spectrum
-    doubled = manager.noise_spectra({**kwargs, "corr_std": 2 * kwargs["corr_std"]})
-    torch.testing.assert_close(doubled, spectra / 4)
     # pooled per micrograph: the workspace interleaves two micrographs
     paths = list(manager.particle_stack["micrograph_path"])
+    groups = torch.tensor(pd.factorize(pd.Series(paths))[0])
     for i in range(num):
         for j in range(num):
             same = torch.equal(spectra[i], spectra[j])
             assert same == (paths[i] == paths[j])
+    # the level makes the spread over orientations at each crop's centre match the
+    # statistics there, per micrograph (the manager's own orientation draw)
+    std = kwargs["corr_std"]
+    centre = std[:, std.shape[-2] // 2, std.shape[-1] // 2].double()
+    angles = null_orientation_euler_angles(
+        min(4096, max(256, -(-65536 // num)))  # the manager's count for this stack
+    )
+    spread = _centre_correlations(kwargs, spectra, angles).var(dim=0)
+    for g in groups.unique():
+        torch.testing.assert_close(
+            spread[groups == g].sum(),
+            centre[groups == g].square().sum(),
+            rtol=1e-4,
+            atol=0,
+        )
+    # doubling the statistics' sigma doubles the calibrated correlation
+    doubled = manager.noise_spectra({**kwargs, "corr_std": 2 * kwargs["corr_std"]})
+    spread2 = _centre_correlations(kwargs, doubled, angles).var(dim=0)
+    for g in groups.unique():
+        torch.testing.assert_close(
+            spread2[groups == g].sum(), 4 * spread[groups == g].sum(), rtol=1e-4, atol=0
+        )
+
+
+def test_manager_keeps_the_estimate_with_local_statistics(workspace):
+    """Per-particle statistics make z independent of the level: no calibration."""
+    manager = _workspace_manager(workspace, 21, apply_global_filtering=False)
+    manager.projection_normalization = "noise_weighted"
+    assert manager.local_statistics_orientations > 0
+    kwargs = manager.make_backend_core_function_kwargs(prefer_refined_angles=False)
+    with patch(
+        "leopard_em.pydantic_models.managers.refine_template_manager."
+        "calibrate_noise_spectra"
+    ) as calibrate:
+        spectra = manager.noise_spectra(kwargs)
+    calibrate.assert_not_called()
+    assert spectra.shape == kwargs["projective_filters"].shape
 
 
 def test_radial_filters_helper_is_shared():
     """Guard: the helpers imported from test_refine_gemm keep their shapes."""
     assert _radial_filters().shape == (NUM_FILTERS, SIZE, SIZE // 2 + 1)
+
+
+def _centre_correlations(
+    kwargs: dict, noise_spectra: torch.Tensor, euler_angles: torch.Tensor
+) -> torch.Tensor:
+    """Noise-weighted correlation at every valid crop's centre, shape (K, N), float64.
+
+    Each particle under its own projective filter and CTF, at each orientation.
+    """
+    images = kwargs["particle_stack_dft"]
+    num = images.shape[0]
+    filters = torch.stack(
+        [
+            kwargs["projective_filters"][n]
+            * calculate_ctf_filter_stack_full_args(
+                defocus_u=kwargs["defocus_u"][n],
+                defocus_v=kwargs["defocus_v"][n],
+                astigmatism_angle=kwargs["defocus_angle"][n],
+                defocus_offsets=torch.zeros(1),
+                pixel_size_offsets=torch.zeros(1),
+                **kwargs["ctf_kwargs"],
+            )[0, 0]
+            for n in range(num)
+        ]
+    )
+    h = filters.shape[-2]
+    crop = images.shape[-2] - h + 1
+    rotations = roma.euler_to_rotmat(
+        EULER_ANGLE_FMT, euler_angles, degrees=True
+    ).float()
+    rows = []
+    for start in range(0, rotations.shape[0], 64):
+        rot = rotations[start : start + 64]
+        k = rot.shape[0]
+        rows.append(
+            score_hypotheses(
+                kwargs["template_dft"],
+                rot.repeat_interleave(num, 0),
+                filters.repeat(k, 1, 1),
+                images.repeat(k, 1, 1),
+                torch.tensor([[crop // 2, crop // 2]]).expand(k * num, -1),
+                noise_spectra=noise_spectra.repeat(k, 1, 1),
+            )
+            .reshape(k, num)
+            .double()
+        )
+    return torch.cat(rows)
+
+
+def test_calibrated_spectra_match_the_statistics_spread(workspace):
+    kwargs = _workspace_kwargs(workspace, 21)
+    num = kwargs["particle_stack_dft"].shape[0]
+    h = int(kwargs["projective_filters"].shape[-2])
+    spectra = estimate_noise_spectra(kwargs["particle_stack_dft"], (h, h))
+    spectra = spectra * _ring_spectrum(h)  # any shape
+    reference = torch.linspace(0.5, 2.0, num)
+    groups = torch.tensor([0, 1, 0, 1, 1, 0])
+    angles = null_orientation_euler_angles(300, seed=3)
+    args = (
+        kwargs["particle_stack_dft"],
+        kwargs["template_dft"],
+        kwargs["projective_filters"],
+        kwargs["defocus_u"],
+        kwargs["defocus_v"],
+        kwargs["defocus_angle"],
+        kwargs["ctf_kwargs"],
+    )
+    calibrated = calibrate_noise_spectra(
+        spectra, *args, reference, angles, groups=groups, batch_size=4
+    )
+    # the shape is kept: one factor per group
+    factor = calibrated / spectra
+    for n in range(num):
+        torch.testing.assert_close(factor[n], factor[n, 0, 0].expand_as(factor[n]))
+        torch.testing.assert_close(factor[n], factor[int(groups[n])])
+    assert not torch.allclose(factor[0], factor[1])
+    # the spread over the orientations equals the reference, per group, exactly
+    # (the edge-mean terms that do not scale with the level are solved for)
+    spread = _centre_correlations(kwargs, calibrated, angles).var(dim=0)
+    for g in (0, 1):
+        torch.testing.assert_close(
+            spread[groups == g].sum(),
+            reference[groups == g].double().square().sum(),
+            rtol=1e-5,
+            atol=0,
+        )
+    # the input level does not matter
+    torch.testing.assert_close(
+        calibrate_noise_spectra(7 * spectra, *args, reference, angles, groups=groups),
+        calibrated,
+        rtol=1e-4,
+        atol=0,
+    )
+    # a group without a usable reference is left as it is
+    partial = reference.clone()
+    partial[groups == 1] = float("nan")
+    kept = calibrate_noise_spectra(spectra, *args, partial, angles, groups=groups)
+    torch.testing.assert_close(kept[groups == 1], spectra[groups == 1])
+    torch.testing.assert_close(kept[groups == 0], calibrated[groups == 0])
+
+    with pytest.raises(ValueError, match="two orientations"):
+        calibrate_noise_spectra(spectra, *args, reference, angles[:1])
+    with pytest.raises(ValueError, match="noise_spectra"):
+        calibrate_noise_spectra(spectra[1:], *args, reference, angles)
+    with pytest.raises(ValueError, match="reference_std"):
+        calibrate_noise_spectra(spectra, *args, reference[1:], angles)
+
+
+def _compact_volume(size: int) -> torch.Tensor:
+    """Detail on a small globular body: a large orientation-averaged part (~0.3)."""
+    axis = torch.arange(size) - size // 2
+    zz, yy, xx = torch.meshgrid(axis, axis, axis, indexing="ij")
+    body = torch.exp(-(xx**2 / 9.0 + yy**2 / 6.0 + zz**2 / 4.0) / 2.0)
+    return _smooth_volume(size, seed=5) + 0.2 * body
+
+
+def test_calibrated_z_is_unit_variance_for_a_compact_template(workspace):
+    """The bug this guards against: sigma is a spread about the orientation mean.
+
+    A search's statistics are the mean and standard deviation over its orientations
+    at each pixel. A compact template's orientation-averaged projection holds a
+    fraction f of each projection's noise variance, and the mean takes it out of
+    sigma. A level read off sigma^2 (periodograms weighted by 1 / sigma^2) then
+    gives refined z with a spread of about sqrt(1 - f); the calibrated level gives
+    1.
+    """
+    base = _workspace_kwargs(workspace, 24)
+    size = int(base["projective_filters"].shape[-2])
+    num, box = 96, 24
+    pad = base["template_dft"].shape[0] / size
+    template_dft = volume_to_rfft_fourier_slice(_compact_volume(size), pad_factor=pad)
+
+    def spectrum_fn(k):
+        return 0.7 + 2.0 * k
+
+    images = _coloured_noise(num, box, spectrum_fn, seed=4)
+    kwargs = {
+        **base,
+        "particle_stack_dft": images,
+        "template_dft": template_dft,
+        "projective_filters": base["projective_filters"][:1].expand(num, -1, -1),
+        "defocus_u": base["defocus_u"][:1].expand(num),
+        "defocus_v": base["defocus_v"][:1].expand(num),
+        "defocus_angle": base["defocus_angle"][:1].expand(num),
+    }
+    radius = (
+        torch.fft.fftfreq(size)[:, None] ** 2 + torch.fft.rfftfreq(size)[None] ** 2
+    ).sqrt()
+    exact = spectrum_fn(radius).expand(num, -1, -1)
+
+    # the search: its own scale (x 3), statistics over many orientations per pixel
+    search = 3.0 * _centre_correlations(
+        kwargs, exact, null_orientation_euler_angles(1024, seed=11)
+    )
+    mean, sigma = search.mean(dim=0), search.std(dim=0, correction=0)
+    coherent = float(mean.square().mean() / (sigma.square() + mean.square()).mean())
+    assert coherent > 0.1  # compact enough to matter
+
+    old = estimate_noise_spectra(
+        images, (size, size), weights=1.0 / sigma.square().float()
+    )
+    new = calibrate_noise_spectra(
+        old,
+        images,
+        template_dft,
+        kwargs["projective_filters"],
+        kwargs["defocus_u"],
+        kwargs["defocus_v"],
+        kwargs["defocus_angle"],
+        kwargs["ctf_kwargs"],
+        sigma.float(),
+        null_orientation_euler_angles(1024, seed=12),
+    )
+    # the orientation-averaged part's spread over a finite orientation set is common
+    # to all boxes, ~(f / (1 - f)) sqrt(2 / K) in z^2: 1024 orientations each
+    held_out = null_orientation_euler_angles(1024, seed=13)
+
+    def z_spread(spectra):
+        cc = _centre_correlations(kwargs, spectra, held_out)
+        return float(((cc - mean) / sigma).std())
+
+    narrow = z_spread(old)
+    assert narrow < 1.0 - coherent / 4
+    assert z_spread(new) == pytest.approx(1.0, abs=0.03)
