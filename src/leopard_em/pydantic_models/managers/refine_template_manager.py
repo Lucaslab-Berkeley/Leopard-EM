@@ -1,20 +1,26 @@
 """Pydantic model for running the refine template program."""
 
+import math
 from typing import Any, ClassVar, Literal
 
 import numpy as np
 import pandas as pd
 import torch
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 from torch_motion_correction.deformation_field import DeformationField
 
-from leopard_em.backend.core_differentiable_refine import core_differentiable_refine
-from leopard_em.backend.core_refine_template import core_refine_template
+from leopard_em.backend.core_refine_template import (
+    calibrate_noise_spectra,
+    core_refine_template,
+    estimate_noise_spectra,
+    null_orientation_euler_angles,
+)
 from leopard_em.pydantic_models.config import (
     ComputationalConfigRefine,
     DefocusSearchConfig,
     MovieConfig,
     PixelSizeSearchConfig,
+    PositionRefinementConfig,
     PreprocessingFilters,
     RefineOrientationConfig,
 )
@@ -35,6 +41,7 @@ from leopard_em.pydantic_models.data_structures.particle_stack.export import (
     check_output_not_input,
 )
 from leopard_em.pydantic_models.formats import (
+    LARGE_STD_PADDING,
     REFINED_DF_COLUMN_ORDER,
     result_column_order,
 )
@@ -47,6 +54,14 @@ from leopard_em.utils.data_io import (
     load_template_tensor,
     read_particle_shifts_from_csv,
 )
+from leopard_em.utils.fourier_slice import projection_shape_from_filters
+
+# Level calibration of the noise-weighted norm (RefineTemplateManager.noise_spectra):
+# orientations scored per particle, enough for about this many hypotheses per stack
+# (the level's relative error is then ~sqrt(2 / hypotheses), ~0.3 % in z^2)
+NOISE_CALIBRATION_HYPOTHESES = 65536
+MIN_NOISE_CALIBRATION_ORIENTATIONS = 256
+MAX_NOISE_CALIBRATION_ORIENTATIONS = 4096
 
 
 class RefineTemplateManager(BaseModel2DTM):
@@ -74,10 +89,42 @@ class RefineTemplateManager(BaseModel2DTM):
         If True, apply filtering to the full micrograph before particle extraction.
         If False, filter are calculated and applied to the cropped particle images.
         Default is True.
+    local_statistics_orientations : int
+        With ``apply_global_filtering=False``, the number of random orientations
+        (uniform over SO(3), fixed seed) over which each particle's correlation mean
+        and standard deviation are recomputed from its own filtered image, pooled
+        over the correlation window, in place of the search's per-pixel statistics.
+        The search's statistics were measured under the micrograph's filters, so a
+        particle filtered on its own correlates on another scale wherever its
+        spectrum differs from the micrograph's, which inflates (or deflates) its
+        refined z-score. 0 keeps the search's statistics. Ignored with
+        ``apply_global_filtering=True``. Used by both refine backends and by
+        ``run_differentiable_refine``, where the statistics carry no gradient.
+        Default is 256, about a third of the cost of 1024 with z-scores within
+        about 1 % of 1024's.
+    projection_normalization : Literal["euclidean", "noise_weighted"]
+        How each filtered template projection is normalized. ``"euclidean"``
+        (default) divides by its sum of squares: the correlation is unit-variance on
+        noise only if the whitened image is flat where the projection has power, and
+        the CTF puts that power on residual Thon rings and on the whitening's radial
+        error, ~1.02-1.05 too wide. ``"noise_weighted"`` divides by
+        ``sqrt(sum_k W_k |P_k|^2 S_k / (h w))``, with ``S`` the whitened particle
+        images' noise power spectrum on the template grid, pooled per micrograph
+        (:func:`~leopard_em.backend.core_refine_template.estimate_noise_spectra`).
+        ``S``'s shape makes every hypothesis's noise variance the same; its level is
+        set so that the correlation's variance over random orientations at each
+        particle's pixel equals ``corr_std^2`` there
+        (:func:`~leopard_em.backend.core_refine_template.calibrate_noise_spectra`),
+        which makes the refined z unit-variance on noise for any template size. The
+        statistics must be the mean and standard deviation over the search's
+        orientations at each pixel, as a 2DTM search computes them.
     template_volume : ExcludedTensor
         The template volume tensor (excluded from serialization).
     movie_config : MovieConfig
         Configuration for the movie.
+    position_refinement_config : PositionRefinementConfig
+        How particle positions are searched by the ``"gemm"`` backend (window
+        half-width and FFT centering). Defaults to a +/- 2 pixel window.
 
     Methods
     -------
@@ -86,7 +133,8 @@ class RefineTemplateManager(BaseModel2DTM):
         Initialize the refine template manager.
     make_backend_core_function_kwargs(self) -> dict[str, Any]
         Create the kwargs for the backend refine_template core function.
-    run_refine_template(self, correlation_batch_size: int = 32) -> None
+    run_refine_template(self, correlation_batch_size: int = 32,
+                        particle_batch_size: int | None = None) -> None
         Run the refine template program.
     refine_result_to_dataframe(self, result, prefer_refined_angles: bool = True)
         -> pd.DataFrame
@@ -107,6 +155,11 @@ class RefineTemplateManager(BaseModel2DTM):
     computational_config: ComputationalConfigRefine
     movie_config: MovieConfig
     apply_global_filtering: bool = True
+    position_refinement_config: PositionRefinementConfig = Field(
+        default_factory=PositionRefinementConfig
+    )
+    local_statistics_orientations: int = Field(default=256, ge=0)
+    projection_normalization: Literal["euclidean", "noise_weighted"] = "euclidean"
 
     # Excluded tensors
     template_volume: ExcludedTensor
@@ -202,6 +255,7 @@ class RefineTemplateManager(BaseModel2DTM):
             pre_exposure=self.movie_config.pre_exposure,
             fluence_per_frame=self.movie_config.fluence_per_frame,
             device_list=self.computational_config.gpu_devices,
+            pad_factor=self.computational_config.template_pad_factor,
         )
 
     def make_differentiable_backend_kwargs(
@@ -275,6 +329,7 @@ class RefineTemplateManager(BaseModel2DTM):
             std_stack=std_stack,
             particle_indices=particle_indices,
             images_are_particles=images_are_particles,
+            pad_factor=self.computational_config.template_pad_factor,
         )
 
     def run_refine_template(
@@ -283,6 +338,7 @@ class RefineTemplateManager(BaseModel2DTM):
         correlation_batch_size: int = 32,
         output_format: Literal["csv", "hdf5"] | None = None,
         allow_file_overwrite: bool | None = None,
+        particle_batch_size: int | None = None,
     ) -> None:
         """Run the refine template program and export the resultant DataFrame.
 
@@ -291,7 +347,7 @@ class RefineTemplateManager(BaseModel2DTM):
         output_dataframe_path : str
             Path to save the refined particle data.
         correlation_batch_size : int
-            Number of cross-correlations to process in one batch, defaults to 32.
+            Number of orientations to process in one batch, defaults to 32.
         output_format : Literal["csv", "hdf5"] | None
             Output back-end to write. Defaults to None, which infers it from the
             extension of ``output_dataframe_path`` (``.csv`` / ``.h5``, ``.hdf5``) and
@@ -300,6 +356,10 @@ class RefineTemplateManager(BaseModel2DTM):
             Deprecated and ignored; an existing file at ``output_dataframe_path`` is
             always overwritten (atomically), unless it is the input particle stack's
             file, which raises ``ValueError``.
+        particle_batch_size : int | None
+            Number of particles each GPU moves to the device and refines at once, to
+            bound GPU memory for large particle stacks. Defaults to None (all of a
+            GPU's particles at once).
         """
         if allow_file_overwrite is not None:
             _warn_allow_file_overwrite_deprecated()
@@ -310,7 +370,11 @@ class RefineTemplateManager(BaseModel2DTM):
 
         backend_kwargs = self.make_backend_core_function_kwargs()
 
-        result = self.get_refine_result(backend_kwargs, correlation_batch_size)
+        result = self.get_refine_result(
+            backend_kwargs,
+            correlation_batch_size,
+            particle_batch_size=particle_batch_size,
+        )
 
         self.export_results(
             output_dataframe_path=output_dataframe_path,
@@ -331,6 +395,7 @@ class RefineTemplateManager(BaseModel2DTM):
         images_are_particles: bool = False,
         output_format: Literal["csv", "hdf5"] | None = None,
         allow_file_overwrite: bool | None = None,
+        particle_batch_size: int | None = None,
     ) -> None:
         """Run the differentiable refine template program and export the DataFrame.
 
@@ -364,7 +429,10 @@ class RefineTemplateManager(BaseModel2DTM):
             Deprecated and ignored; an existing file at ``output_dataframe_path`` is
             always overwritten (atomically), unless it is the input particle stack's
             file, which raises ``ValueError``.
-
+        particle_batch_size : int | None
+            Number of particles each GPU moves to the device and refines at once, to
+            bound GPU memory for large particle stacks. Defaults to None (all of a
+            GPU's particles at once).
         """
         if allow_file_overwrite is not None:
             _warn_allow_file_overwrite_deprecated()
@@ -383,7 +451,10 @@ class RefineTemplateManager(BaseModel2DTM):
         )
 
         result = self.get_refine_result(
-            backend_kwargs, correlation_batch_size, use_differentiable=True
+            backend_kwargs,
+            correlation_batch_size,
+            use_differentiable=True,
+            particle_batch_size=particle_batch_size,
         )
 
         self.export_results(
@@ -397,6 +468,7 @@ class RefineTemplateManager(BaseModel2DTM):
         backend_kwargs: dict,
         correlation_batch_size: int = 32,
         use_differentiable: bool = False,
+        particle_batch_size: int | None = None,
     ) -> dict[str, np.ndarray | torch.Tensor]:
         """Get refine template result.
 
@@ -407,8 +479,13 @@ class RefineTemplateManager(BaseModel2DTM):
         correlation_batch_size : int
             Number of orientations to process at once. Defaults to 32.
         use_differentiable : bool
-            If True, use differentiable refine. If False, use regular refine.
-            Defaults to False.
+            If True, run with grad mode enabled and return the result as tensors, so
+            the refined cross-correlation and z-score carry gradients to any input
+            that requires grad. If False, return numpy arrays. Defaults to False.
+        particle_batch_size : int | None
+            Number of particles each GPU moves to the device and refines at once, to
+            bound GPU memory for large particle stacks. Defaults to None (all of a
+            GPU's particles at once).
 
         Returns
         -------
@@ -416,22 +493,125 @@ class RefineTemplateManager(BaseModel2DTM):
             The result of the refine template program. Returns torch.Tensor
             for differentiable refine, np.ndarray for regular refine.
         """
-        # pylint: disable=duplicate-code
-        if use_differentiable:
-            result = core_differentiable_refine(
-                batch_size=correlation_batch_size,
-                num_cuda_streams=self.computational_config.num_cpus,
-                **backend_kwargs,
+        refine_options: dict[str, Any] = {
+            "batch_size": correlation_batch_size,
+            "num_cuda_streams": self.computational_config.num_cpus,
+            "backend": self.computational_config.backend,
+            "shift_search_radius": self.position_refinement_config.shift_search_radius,
+            "fft_centering": self.position_refinement_config.fft_centering,
+            "particle_batch_size": particle_batch_size,
+        }
+        if self._uses_local_statistics():
+            # per-particle filters: the search's statistics do not match (see the
+            # local_statistics_orientations attribute)
+            refine_options["null_euler_angles"] = null_orientation_euler_angles(
+                self.local_statistics_orientations
             )
-            # Keep as torch.Tensor for differentiable refine
-            return result
-        result = core_refine_template(
-            batch_size=correlation_batch_size,
-            num_cuda_streams=self.computational_config.num_cpus,
-            **backend_kwargs,
+        if self.projection_normalization == "noise_weighted":
+            refine_options["noise_spectra"] = self.noise_spectra(backend_kwargs)
+        if use_differentiable:
+            with torch.enable_grad():
+                tensor_result: dict[str, np.ndarray | torch.Tensor] = {
+                    **core_refine_template(**refine_options, **backend_kwargs)
+                }
+            return tensor_result
+
+        result = core_refine_template(**refine_options, **backend_kwargs)
+        return {k: v.cpu().numpy() for k, v in result.items()}
+
+    def noise_spectra(self, backend_kwargs: dict) -> torch.Tensor:
+        """Noise power spectra of the backend's particle images, one per micrograph.
+
+        The shape comes from
+        :func:`~leopard_em.backend.core_refine_template.estimate_noise_spectra`: the
+        particles are pooled by ``micrograph_path`` when the particle stack has one
+        row per backend particle, else all together, each periodogram weighted by
+        ``1 / sigma^2`` (``sigma`` the mean of the particle's ``corr_std`` over its
+        valid crop; padded values left out, a particle with none left out of the
+        pool).
+
+        The level is then set by
+        :func:`~leopard_em.backend.core_refine_template.calibrate_noise_spectra`
+        when the z-score uses the particle stack's statistics: each micrograph's
+        spectra are scaled so the correlation's variance over
+        ``NOISE_CALIBRATION_HYPOTHESES / N`` (at least
+        ``MIN_NOISE_CALIBRATION_ORIENTATIONS``) uniform random orientations, at the
+        centre of each valid crop, equals ``corr_std^2`` there. With per-particle
+        statistics (``local_statistics_orientations``) the z-score does not depend on
+        the level, and it is left as estimated.
+
+        Parameters
+        ----------
+        backend_kwargs : dict
+            The backend keyword arguments (``particle_stack_dft``,
+            ``projective_filters``, ``corr_std``, ``template_dft``, the defocus
+            arrays, ``ctf_kwargs``, ``mag_matrix`` and ``device``).
+
+        Returns
+        -------
+        torch.Tensor
+            Shape ``(N, h, w // 2 + 1)``.
+        """
+        particle_stack_dft = backend_kwargs["particle_stack_dft"].detach()
+        filters = backend_kwargs["projective_filters"]
+        template_shape = projection_shape_from_filters(filters)
+        groups = None
+        num = particle_stack_dft.shape[0]
+        try:
+            paths = self.particle_stack["micrograph_path"]
+        except KeyError:
+            paths = None
+        if paths is not None and len(paths) == num:
+            codes, _ = pd.factorize(paths.astype(str))
+            groups = torch.as_tensor(codes, device=particle_stack_dft.device)
+        with torch.no_grad():
+            std = backend_kwargs["corr_std"].detach().to(torch.float64)
+            valid = torch.isfinite(std) & (std > 0) & (std < LARGE_STD_PADDING / 2)
+            count = valid.flatten(1).sum(dim=1)
+            mean = torch.where(valid, std, 0.0).flatten(1).sum(dim=1) / count.clamp(
+                min=1
+            )
+            weights = torch.where(count > 0, 1.0 / mean.square(), 0.0)
+            spectra = estimate_noise_spectra(
+                particle_stack_dft,
+                template_shape,
+                groups,
+                weights=weights.to(particle_stack_dft.device),
+            )
+            if self._uses_local_statistics():
+                return spectra
+            centre = std[:, std.shape[-2] // 2, std.shape[-1] // 2]
+            centre_valid = valid[:, std.shape[-2] // 2, std.shape[-1] // 2]
+            usable = max(1, int(centre_valid.sum()))
+            num_orient = min(
+                MAX_NOISE_CALIBRATION_ORIENTATIONS,
+                max(
+                    MIN_NOISE_CALIBRATION_ORIENTATIONS,
+                    math.ceil(NOISE_CALIBRATION_HYPOTHESES / usable),
+                ),
+            )
+            devices = backend_kwargs.get("device") or [particle_stack_dft.device]
+            return calibrate_noise_spectra(
+                spectra,
+                particle_stack_dft,
+                backend_kwargs["template_dft"].detach(),
+                filters.detach(),
+                backend_kwargs["defocus_u"],
+                backend_kwargs["defocus_v"],
+                backend_kwargs["defocus_angle"],
+                backend_kwargs["ctf_kwargs"],
+                torch.where(centre_valid, centre, torch.nan),
+                null_orientation_euler_angles(num_orient),
+                groups=groups,
+                mag_matrix=backend_kwargs.get("mag_matrix"),
+                device=devices[0],
+            )
+
+    def _uses_local_statistics(self) -> bool:
+        """Whether the backend replaces the stack's statistics by per-particle ones."""
+        return (
+            not self.apply_global_filtering and self.local_statistics_orientations > 0
         )
-        result = {k: v.cpu().numpy() for k, v in result.items()}
-        return result
 
     # pylint: disable=too-many-locals
     def refine_result_to_dataframe(

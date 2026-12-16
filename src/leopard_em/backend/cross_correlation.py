@@ -2,11 +2,15 @@
 
 import torch
 from torch_fourier_shell_correlation import fsc
-from torch_fourier_slice import extract_central_slices_rfft_3d, transform_slice_2d
 
 from leopard_em.backend.utils import (
+    noise_weighted_power,
     normalize_template_projection,
     normalize_template_projection_compiled,
+)
+from leopard_em.utils.fourier_slice import (
+    extract_template_fourier_slices,
+    projection_shape_from_filters,
 )
 from leopard_em.utils.zipfft_support import (
     zipfft,
@@ -21,6 +25,36 @@ def _image_shape_from_rfft(image_dft: torch.Tensor) -> tuple[int, int]:
     Assumes an even real-space width, which every Leopard-EM padding path guarantees.
     """
     return (int(image_dft.shape[-2]), 2 * (int(image_dft.shape[-1]) - 1))
+
+
+def square_image_shape_from_rfft(image_dft: torch.Tensor) -> tuple[int, int]:
+    """Real-space ``(H, H)`` of a square image from its ``(H, H // 2 + 1)`` RFFT.
+
+    The RFFT width alone can't tell an even width from the odd width one larger, so
+    this uses the height. Particle boxes are square, so this holds for odd sizes too.
+
+    Parameters
+    ----------
+    image_dft : torch.Tensor
+        RFFT of one or more square images, shape ``(..., H, H // 2 + 1)``.
+
+    Returns
+    -------
+    tuple[int, int]
+        The real-space ``(H, H)``.
+
+    Raises
+    ------
+    ValueError
+        If the RFFT shape is not that of a square image.
+    """
+    height, rfft_width = int(image_dft.shape[-2]), int(image_dft.shape[-1])
+    if rfft_width != height // 2 + 1:
+        raise ValueError(
+            "Particle images must be square: expected an RFFT of shape "
+            f"(..., {height}, {height // 2 + 1}), got (..., {height}, {rfft_width})."
+        )
+    return height, height
 
 
 # pylint: disable=too-many-locals,E1102
@@ -52,8 +86,10 @@ def do_streamed_orientation_cross_correlate(
         already applied. Has shape (H, W // 2 + 1).
     template_dft : torch.Tensor
         Real-fourier transform (RFFT) of the template volume to take Fourier
-        slices from. Has shape (l, h, w // 2 + 1) where (l, h, w) is the original
-        real-space shape of the template volume.
+        slices from, as prepared by 'volume_to_rfft_fourier_slice'. Has shape
+        (L, H, W // 2 + 1) where (L, H, W) is the (possibly zero-padded) real-space
+        shape of the template volume. Slices are cropped back to the template size
+        (h, w), which is taken from 'projective_filters'.
     rotation_matrices : torch.Tensor
         Rotation matrices to apply to the template volume. Has shape
         (num_orientations, 3, 3).
@@ -84,7 +120,7 @@ def do_streamed_orientation_cross_correlate(
         image_shape_real = _image_shape_from_rfft(image_dft)
 
     # Accounting for RFFT shape
-    projection_shape_real = (template_dft.shape[1], template_dft.shape[2] * 2 - 2)
+    projection_shape_real = projection_shape_from_filters(projective_filters)
 
     num_orientations = rotation_matrices.shape[0]
     num_Cs = projective_filters.shape[0]  # pylint: disable=invalid-name
@@ -96,21 +132,14 @@ def do_streamed_orientation_cross_correlate(
         device=image_dft.device,
     )
 
-    # Do a batched Fourier slice extraction for all the orientations at once.
-    fourier_slices = extract_central_slices_rfft_3d(
-        volume_rfft=template_dft,
+    # Extract template-size central slices (cropping a padded volume and
+    # applying the anisotropic magnification transform when provided)
+    fourier_slices = extract_template_fourier_slices(
+        template_dft=template_dft,
         rotation_matrices=rotation_matrices,
+        projection_shape=projection_shape_real,
+        mag_matrix=mag_matrix,
     )
-    # Apply anisotropic magnification transform if provided
-    if mag_matrix is not None:
-        rfft_shape = (template_dft.shape[1], template_dft.shape[2])
-        stack_shape = (num_orientations,)
-        fourier_slices = transform_slice_2d(
-            projection_image_dfts=fourier_slices,
-            rfft_shape=rfft_shape,
-            stack_shape=stack_shape,
-            transform_matrix=mag_matrix,
-        )
     fourier_slices = torch.fft.ifftshift(fourier_slices, dim=(-2,))
     fourier_slices[..., 0, 0] = 0 + 0j  # zero out the DC component (mean zero)
     fourier_slices *= -1  # flip contrast
@@ -190,6 +219,7 @@ def do_batched_orientation_cross_correlate(
     requires_grad: bool = False,
     mag_matrix: torch.Tensor | None = None,
     image_shape_real: tuple[int, int] | None = None,
+    noise_spectrum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Batched projection and cross-correlation with fixed (batched) filters.
 
@@ -208,8 +238,10 @@ def do_batched_orientation_cross_correlate(
         already applied. Has shape (H, W // 2 + 1).
     template_dft : torch.Tensor
         Real-fourier transform (RFFT) of the template volume to take Fourier
-        slices from. Has shape (l, h, w // 2 + 1) where (l, h, w) is the original
-        real-space shape of the template volume.
+        slices from, as prepared by 'volume_to_rfft_fourier_slice'. Has shape
+        (L, H, W // 2 + 1) where (L, H, W) is the (possibly zero-padded) real-space
+        shape of the template volume. Slices are cropped back to the template size
+        (h, w), which is taken from 'projective_filters'.
     rotation_matrices : torch.Tensor
         Rotation matrices to apply to the template volume. Has shape
         (num_orientations, 3, 3).
@@ -229,6 +261,12 @@ def do_batched_orientation_cross_correlate(
         True real-space shape ``(H, W)`` of the image. When None, it is inferred from
         ``image_dft`` assuming an untransposed ``(H, W // 2 + 1)`` RFFT layout.
         Default is None.
+    noise_spectrum : torch.Tensor | None, optional
+        Noise power spectrum of the image's template-sized patches, shape
+        (h, w // 2 + 1), RFFT and not fftshifted. If given (with
+        ``apply_normalization``), each projection is normalized by its noise-weighted
+        power (:func:`~leopard_em.backend.utils.noise_weighted_power`) instead of its
+        sum of squares. Default is None.
 
     Returns
     -------
@@ -241,7 +279,7 @@ def do_batched_orientation_cross_correlate(
     if image_shape_real is None:
         image_shape_real = _image_shape_from_rfft(image_dft)
 
-    projection_shape_real = (template_dft.shape[1], template_dft.shape[2] * 2 - 2)
+    projection_shape_real = projection_shape_from_filters(projective_filters)
 
     num_Cs = projective_filters.shape[0]  # pylint: disable=invalid-name
     num_defocus = projective_filters.shape[1]
@@ -257,22 +295,14 @@ def do_batched_orientation_cross_correlate(
         device=image_dft.device,
     )
 
-    # Extract central slice(s) from the template volume
-    fourier_slice = extract_central_slices_rfft_3d(
-        volume_rfft=template_dft,
+    # Extract template-size central slices (cropping a padded volume and
+    # applying the anisotropic magnification transform when provided)
+    fourier_slice = extract_template_fourier_slices(
+        template_dft=template_dft,
         rotation_matrices=rotation_matrices,
+        projection_shape=projection_shape_real,
+        mag_matrix=mag_matrix,
     )
-    # Apply anisotropic magnification transform if provided
-    # pylint: disable=duplicate-code
-    if mag_matrix is not None:
-        rfft_shape = (template_dft.shape[1], template_dft.shape[2])
-        stack_shape = (rotation_matrices.shape[0],)
-        fourier_slice = transform_slice_2d(
-            projection_image_dfts=fourier_slice,
-            rfft_shape=rfft_shape,
-            stack_shape=stack_shape,
-            transform_matrix=mag_matrix,
-        )
     fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,))
     # Zero out the DC component (mean zero) - avoid in-place when requires_grad
     if requires_grad:
@@ -282,6 +312,11 @@ def do_batched_orientation_cross_correlate(
 
     # Apply the projective filters on a new batch dimension
     fourier_slice = fourier_slice[None, None, ...] * projective_filters[:, :, None, ...]
+    noise_power = None
+    if apply_normalization and noise_spectrum is not None:
+        noise_power = noise_weighted_power(
+            fourier_slice, noise_spectrum, projection_shape_real
+        )
 
     # Inverse Fourier transform into real space and normalize
     projections = torch.fft.irfftn(fourier_slice, dim=(-2, -1))
@@ -292,6 +327,7 @@ def do_batched_orientation_cross_correlate(
             projections,
             projection_shape_real,
             image_shape_real,
+            noise_power,
         )
 
     for j in range(num_defocus):
@@ -310,15 +346,45 @@ def do_batched_orientation_cross_correlate(
             if requires_grad:
                 # Don't use out= parameter to preserve autograd
                 cross_correlation[k, j, ...] = torch.fft.irfftn(
-                    projections_dft, dim=(-2, -1)
+                    projections_dft, dim=(-2, -1), s=image_shape_real
                 )
             else:
                 # Use out= parameter for memory efficiency
                 torch.fft.irfftn(
-                    projections_dft, dim=(-2, -1), out=cross_correlation[k, j, ...]
+                    projections_dft,
+                    dim=(-2, -1),
+                    s=image_shape_real,
+                    out=cross_correlation[k, j, ...],
                 )
 
     return cross_correlation
+
+
+def _filtered_template_slices(
+    template_dft: torch.Tensor,
+    rotation_matrices: torch.Tensor,
+    projective_filters: torch.Tensor,
+    mag_matrix: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Filtered template slices before the inverse transform (DC at ``[0, 0]``).
+
+    Template-size central slices (a padded volume cropped, the magnification
+    transform applied when given), DC removed, contrast flipped and the projective
+    filters applied on a new orientation dimension: shape
+    (..., orientations, h, w // 2 + 1) for filters of shape (..., h, w // 2 + 1).
+    """
+    fourier_slice = extract_template_fourier_slices(
+        template_dft=template_dft,
+        rotation_matrices=rotation_matrices,
+        projection_shape=projection_shape_from_filters(projective_filters),
+        mag_matrix=mag_matrix,
+    )
+    fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,))
+    fourier_slice[..., 0, 0] = 0 + 0j  # zero out the DC component (mean zero)
+    fourier_slice *= -1  # flip contrast
+
+    # Apply the projective filters on a new orientation dimension
+    return fourier_slice * projective_filters[..., None, :, :]
 
 
 # pylint: disable=E1102
@@ -330,6 +396,7 @@ def do_batched_orientation_cross_correlate_cpu(
     apply_normalization: bool = True,
     mag_matrix: torch.Tensor | None = None,
     image_shape_real: tuple[int, int] | None = None,
+    noise_spectrum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Same as `do_streamed_orientation_cross_correlate` but on the CPU.
 
@@ -346,7 +413,8 @@ def do_batched_orientation_cross_correlate_cpu(
         already applied. Has shape (H, W // 2 + 1).
     template_dft : torch.Tensor
         Real-fourier transform (RFFT) of the template volume to take Fourier
-        slices from. Has shape (l, h, w // 2 + 1).
+        slices from, as prepared by 'volume_to_rfft_fourier_slice'. Has shape
+        (L, H, W // 2 + 1); may be zero-padded relative to the template size.
     rotation_matrices : torch.Tensor
         Rotation matrices to apply to the template volume. Has shape
         (orientations, 3, 3).
@@ -362,6 +430,9 @@ def do_batched_orientation_cross_correlate_cpu(
         True real-space shape ``(H, W)`` of the image. When None, it is inferred from
         ``image_dft`` assuming an untransposed ``(H, W // 2 + 1)`` RFFT layout.
         Default is None.
+    noise_spectrum : torch.Tensor | None, optional
+        Noise power spectrum of the image's template-sized patches; see
+        :func:`do_batched_orientation_cross_correlate`. Default is None.
 
     Returns
     -------
@@ -372,32 +443,17 @@ def do_batched_orientation_cross_correlate_cpu(
     if image_shape_real is None:
         image_shape_real = _image_shape_from_rfft(image_dft)
 
-    projection_shape_real = (template_dft.shape[1], template_dft.shape[2] * 2 - 2)
+    projection_shape_real = projection_shape_from_filters(projective_filters)
 
-    # Extract central slice(s) from the template volume
-    fourier_slice = extract_central_slices_rfft_3d(
-        volume_rfft=template_dft,
-        rotation_matrices=rotation_matrices,
+    # Filtered projections, before normalization
+    fourier_slice = _filtered_template_slices(
+        template_dft, rotation_matrices, projective_filters, mag_matrix
     )
-    # Apply anisotropic magnification transform if provided
-    # pylint: disable=duplicate-code
-    if mag_matrix is not None:
-        rfft_shape = (template_dft.shape[1], template_dft.shape[2])
-        stack_shape = (rotation_matrices.shape[0],)
-        fourier_slice = transform_slice_2d(
-            projection_image_dfts=fourier_slice,
-            rfft_shape=rfft_shape,
-            stack_shape=stack_shape,
-            transform_matrix=mag_matrix,
+    noise_power = None
+    if apply_normalization and noise_spectrum is not None:
+        noise_power = noise_weighted_power(
+            fourier_slice, noise_spectrum, projection_shape_real
         )
-    fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,))
-    fourier_slice[..., 0, 0] = 0 + 0j  # zero out the DC component (mean zero)
-    fourier_slice *= -1  # flip contrast
-
-    # Apply the projective filters on a new batch dimension
-    fourier_slice = fourier_slice[None, None, ...] * projective_filters[:, :, None, ...]
-
-    # Inverse Fourier transform into real space and normalize
     projections = torch.fft.irfftn(fourier_slice, dim=(-2, -1))
     projections = torch.fft.ifftshift(projections, dim=(-2, -1))
 
@@ -406,6 +462,7 @@ def do_batched_orientation_cross_correlate_cpu(
             projections,
             projection_shape_real,
             image_shape_real,
+            noise_power,
         )
 
     # Padded forward Fourier transform for cross-correlation
@@ -414,7 +471,9 @@ def do_batched_orientation_cross_correlate_cpu(
 
     # Cross correlation step by element-wise multiplication
     projections_dft = image_dft[None, None, None, ...] * projections_dft.conj()
-    cross_correlation = torch.fft.irfftn(projections_dft, dim=(-2, -1))
+    cross_correlation = torch.fft.irfftn(
+        projections_dft, dim=(-2, -1), s=image_shape_real
+    )
 
     return cross_correlation
 
@@ -459,25 +518,20 @@ def do_batched_orientation_frc(
     if image_shape_real is None:
         image_shape_real = _image_shape_from_rfft(image_dft)
 
-    projection_shape_real = (template_dft.shape[1], template_dft.shape[2] * 2 - 2)
+    projection_shape_real = projection_shape_from_filters(projective_filters)
 
     num_orientations = rotation_matrices.shape[0]
     num_cs = projective_filters.shape[0]
     num_defocus = projective_filters.shape[1]
 
-    fourier_slice = extract_central_slices_rfft_3d(
-        volume_rfft=template_dft,
+    # Extract template-size central slices (cropping a padded volume and
+    # applying the anisotropic magnification transform when provided)
+    fourier_slice = extract_template_fourier_slices(
+        template_dft=template_dft,
         rotation_matrices=rotation_matrices,
+        projection_shape=projection_shape_real,
+        mag_matrix=mag_matrix,
     )
-    if mag_matrix is not None:
-        rfft_shape = (template_dft.shape[1], template_dft.shape[2])
-        stack_shape = (num_orientations,)
-        fourier_slice = transform_slice_2d(
-            projection_image_dfts=fourier_slice,
-            rfft_shape=rfft_shape,
-            stack_shape=stack_shape,
-            transform_matrix=mag_matrix,
-        )
     fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,))
     fourier_slice[..., 0, 0] = 0 + 0j
     fourier_slice *= -1
@@ -547,8 +601,10 @@ def do_batched_orientation_cross_correlate_zipfft(
         ``leopard_em.backend.core_match_template``).
     template_dft : torch.Tensor
         Real-fourier transform (RFFT) of the template volume to take Fourier
-        slices from. Has shape (l, h, w // 2 + 1) where (l, h, w) is the original
-        real-space shape of the template volume.
+        slices from, as prepared by 'volume_to_rfft_fourier_slice'. Has shape
+        (L, H, W // 2 + 1) where (L, H, W) is the (possibly zero-padded) real-space
+        shape of the template volume. Slices are cropped back to the template size
+        (h, w), which is taken from 'projective_filters'.
     rotation_matrices : torch.Tensor
         Rotation matrices to apply to the template volume. Has shape
         (num_orientations, 3, 3).
@@ -584,7 +640,7 @@ def do_batched_orientation_cross_correlate_zipfft(
         )
 
     # Accounting for RFFT shape
-    projection_shape_real = (template_dft.shape[1], template_dft.shape[2] * 2 - 2)
+    projection_shape_real = projection_shape_from_filters(projective_filters)
 
     # 'image_shape_real' is the true (H, W)
     # 'transposed_dft_shape' is the layout the zipFFT reads
@@ -620,10 +676,12 @@ def do_batched_orientation_cross_correlate_zipfft(
         device=image_dft.device,
     )
 
-    # Extract central slice(s) from the template volume
-    fourier_slice = extract_central_slices_rfft_3d(
-        volume_rfft=template_dft,
+    # Extract template-size central slices (cropping a padded volume and
+    # applying the anisotropic magnification transform when provided)
+    fourier_slice = extract_template_fourier_slices(
+        template_dft=template_dft,
         rotation_matrices=rotation_matrices,
+        projection_shape=projection_shape_real,
     )
     fourier_slice = torch.fft.ifftshift(fourier_slice, dim=(-2,))
     fourier_slice[..., 0, 0] = 0 + 0j  # zero out the DC component (mean zero)

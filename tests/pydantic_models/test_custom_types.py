@@ -42,8 +42,8 @@ def test_particle_stack_yaml_round_trip(tmp_path):
     ).to_csv(df_path, index=False)
     stack = ParticleStack(
         df_path=str(df_path),
-        extracted_box_size=(24, 22),
-        original_template_size=(16, 15),
+        extracted_box_size=(24, 24),
+        original_template_size=(16, 16),
     )
     path = tmp_path / "stack.yaml"
     stack.to_yaml(path)

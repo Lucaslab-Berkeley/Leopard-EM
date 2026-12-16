@@ -105,10 +105,52 @@ def attempt_torch_compilation(
         return target_func
 
 
+def noise_weighted_power(
+    filtered_slices: torch.Tensor,
+    noise_spectrum: torch.Tensor,
+    template_shape: tuple[int, int],
+) -> torch.Tensor:
+    r"""Noise variance of the correlation with each filtered projection.
+
+    For a projection with (DC-zeroed) RFFT ``P`` on the template grid and an image
+    whose ``(h, w)`` patches have the noise power spectrum ``s`` (see
+    :func:`leopard_em.backend.core_refine_template.estimate_noise_spectra`), the
+    variance of the projection's inner product with a patch is
+    ``sum_k W_k |P_k|^2 s_k / (h w)`` (``W`` the RFFT Hermitian weights). For white
+    noise (``s = 1``) this is ``sum_x p(x)^2``, the power that
+    :func:`normalize_template_projection` divides by.
+
+    Parameters
+    ----------
+    filtered_slices : torch.Tensor
+        Filtered projections in Fourier space, DC at index ``[0, 0]`` (not
+        fftshifted), shape ``(..., h, w // 2 + 1)``.
+    noise_spectrum : torch.Tensor
+        Noise power spectrum on the same grid, broadcastable to ``filtered_slices``.
+    template_shape : tuple[int, int]
+        Real-space projection shape ``(h, w)``.
+
+    Returns
+    -------
+    torch.Tensor
+        Shape ``filtered_slices.shape[:-2] + (1, 1)``.
+    """
+    h, w = template_shape
+    weights = torch.full(filtered_slices.shape[-2:], 2.0, device=filtered_slices.device)
+    weights[:, 0] = 1.0
+    if w % 2 == 0:
+        weights[:, -1] = 1.0
+    power = filtered_slices.real.square() + filtered_slices.imag.square()
+    return (power * (weights * noise_spectrum)).sum(dim=(-2, -1), keepdim=True) / (
+        h * w
+    )
+
+
 def normalize_template_projection(
     projections: torch.Tensor,  # shape (batch, h, w)
     small_shape: tuple[int, int],  # (h, w)
     large_shape: tuple[int, int],  # (H, W)
+    noise_power: torch.Tensor | None = None,
 ) -> torch.Tensor:
     r"""Subtract mean of edge values and set variance to 1 (in large shape).
 
@@ -146,6 +188,13 @@ def normalize_template_projection(
         Shape of the template.
     large_shape : tuple[int, int]
         Shape of the image (in large space).
+    noise_power : torch.Tensor | None, optional
+        Noise-weighted power of each projection, :func:`noise_weighted_power`,
+        broadcastable to ``(..., 1, 1)``. If given, it replaces the projection's sum
+        of squares in the variance, so the correlation with an image whose patches
+        have that noise spectrum has unit variance, whatever the spectrum's shape.
+        With the sum of squares (None, default) the variance is 1 only for a white
+        image. The edge-mean and padding terms are unchanged.
 
     Returns
     -------
@@ -163,6 +212,9 @@ def normalize_template_projection(
     )
 
     # Subtract the edge pixel mean and calculate variance of small, unpadded projection
+    if noise_power is not None:
+        # sum of squares of the (zero-mean) projection, replaced below
+        euclidean_power = projections.square().sum(dim=(-2, -1), keepdim=True)
     projections = projections - edge_pixels.mean(dim=-1)[..., None, None]
 
     # # Calculate variance like cisTEM (does not match desired results...)
@@ -185,6 +237,8 @@ def normalize_template_projection(
     variance = variance + (
         (large_shape[0] - small_shape[0]) * (large_shape[1] - small_shape[1]) * mean**2
     )
+    if noise_power is not None:
+        variance = variance - euclidean_power + noise_power
 
     projections = (projections * large_size_sqrt) / torch.sqrt(variance.clamp_min(1e-8))
     return projections

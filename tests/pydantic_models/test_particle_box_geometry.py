@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pydantic
 import pytest
 import torch
 
@@ -14,6 +15,13 @@ from leopard_em.pydantic_models.data_structures.particle_stack.geometry import (
 BOX = (24, 22)
 TEMPLATE = (16, 15)
 GEOMETRY = ParticleBoxGeometry(extracted_box_size=BOX, original_template_size=TEMPLATE)
+
+# ParticleStack only accepts square sizes; an odd difference still shows rounding
+STACK_BOX = (23, 23)
+STACK_TEMPLATE = (16, 16)
+STACK_GEOMETRY = ParticleBoxGeometry(
+    extracted_box_size=STACK_BOX, original_template_size=STACK_TEMPLATE
+)
 
 
 def test_valid_size_and_margin():
@@ -79,14 +87,14 @@ def test_stat_map_crop_matches_particle_box_correlation():
 def test_particle_stack_geometry_property():
     stack = ParticleStack(
         df_path="",
-        extracted_box_size=BOX,
-        original_template_size=TEMPLATE,
+        extracted_box_size=STACK_BOX,
+        original_template_size=STACK_TEMPLATE,
         skip_df_load=True,
     )
-    assert stack.geometry == GEOMETRY
+    assert stack.geometry == STACK_GEOMETRY
 
     stack.extracted_box_size = (30, 30)
-    assert stack.geometry.valid_size == (15, 16)
+    assert stack.geometry.valid_size == (15, 15)
 
 
 def test_particle_stack_crops_at_geometry_origins():
@@ -98,22 +106,45 @@ def test_particle_stack_crops_at_geometry_origins():
     )
     stack = ParticleStack(
         df_path="",
-        extracted_box_size=BOX,
-        original_template_size=TEMPLATE,
+        extracted_box_size=STACK_BOX,
+        original_template_size=STACK_TEMPLATE,
         skip_df_load=True,
     )
     stack._df = df
 
     groups = [pd.Index([0, 1])]
-    particles = stack.construct_image_stack(image[None], groups, BOX)
-    stat_regions = stack.construct_image_stack(image[None], groups, GEOMETRY.valid_size)
+    particles = stack.construct_image_stack(image[None], groups, STACK_BOX)
+    stat_regions = stack.construct_image_stack(
+        image[None], groups, STACK_GEOMETRY.valid_size
+    )
 
     for i, (pos_y, pos_x) in enumerate(positions):
-        oy, ox = pos_y - GEOMETRY.margin[0], pos_x - GEOMETRY.margin[1]
+        oy, ox = pos_y - STACK_GEOMETRY.margin[0], pos_x - STACK_GEOMETRY.margin[1]
         torch.testing.assert_close(
-            particles[i], image[oy : oy + BOX[0], ox : ox + BOX[1]]
+            particles[i], image[oy : oy + STACK_BOX[0], ox : ox + STACK_BOX[1]]
         )
         torch.testing.assert_close(
             stat_regions[i],
-            image[oy : oy + GEOMETRY.valid_size[0], ox : ox + GEOMETRY.valid_size[1]],
+            image[
+                oy : oy + STACK_GEOMETRY.valid_size[0],
+                ox : ox + STACK_GEOMETRY.valid_size[1],
+            ],
+        )
+
+
+@pytest.mark.parametrize(
+    ("box", "template", "field"),
+    [
+        ((24, 22), (16, 16), "extracted_box_size"),
+        ((24, 24), (16, 15), "original_template_size"),
+    ],
+)
+def test_particle_stack_rejects_non_square_sizes(box, template, field):
+    """Refine and related programs assume square particle boxes and templates."""
+    with pytest.raises(pydantic.ValidationError, match=f"{field} must be square"):
+        ParticleStack(
+            df_path="",
+            extracted_box_size=box,
+            original_template_size=template,
+            skip_df_load=True,
         )

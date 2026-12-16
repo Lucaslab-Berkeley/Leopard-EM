@@ -19,7 +19,10 @@ from leopard_em.backend.core_refine_template import (
     _tqdm_for_refine_particle_loop,
     construct_multi_gpu_refine_template_kwargs,
 )
-from leopard_em.backend.cross_correlation import do_batched_orientation_frc
+from leopard_em.backend.cross_correlation import (
+    do_batched_orientation_frc,
+    square_image_shape_from_rfft,
+)
 from leopard_em.backend.distributed import run_device_jobs
 from leopard_em.backend.utils import EULER_ANGLE_FMT
 from leopard_em.utils.ctf_utils import (
@@ -528,6 +531,7 @@ def _iter_refine_particle_frc_batches(
             projective_filters=combined_projective_filter,
             apply_normalization=apply_projection_normalization,
             mag_matrix=mag_matrix,
+            image_shape_real=square_image_shape_from_rfft(particle_image_dft),
         )
         yield (
             start_idx,
